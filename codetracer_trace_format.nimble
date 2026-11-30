@@ -205,6 +205,9 @@ task test, "Run all tests":
   # delta before a chunk's first AbsoluteStep.
   exec "nim c -r -d:release -p:src tests/test_step_encoding_rule.nim"
   exec "nim c -r -p:src tests/test_value_stream.nim"
+  # Records straddling every length boundary of the writer's in-place
+  # encoding and its reused copy of the last step's values.
+  exec "nim c -r -p:src tests/test_value_record_round_trip.nim"
   # The value reader's `typeId` is read off the CBOR without decoding it; it
   # must answer what a full decode does, for every kind.
   exec "nim c -r -p:src tests/test_cbor_top_level_type_id.nim"
