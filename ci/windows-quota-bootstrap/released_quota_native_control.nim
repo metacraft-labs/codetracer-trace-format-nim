@@ -16,6 +16,44 @@ proc pipeServer(pipe: Handle; pid: ptr DWORD): WINBOOL {.stdcall,
 proc processImage(process: Handle; flags: DWORD; buffer: WideCString;
   size: ptr DWORD): WINBOOL {.stdcall, dynlib: "kernel32.dll",
   importc: "QueryFullProcessImageNameW".}
+proc openToken(process: Handle; access: DWORD; token: ptr Handle): WINBOOL
+  {.stdcall, dynlib: "advapi32.dll", importc: "OpenProcessToken".}
+proc tokenInformation(token: Handle; class: cint; buffer: pointer;
+  size: DWORD; needed: ptr DWORD): WINBOOL {.stdcall, dynlib: "advapi32.dll",
+  importc: "GetTokenInformation".}
+proc sidToText(sid: pointer; text: ptr WideCString): WINBOOL {.stdcall,
+  dynlib: "advapi32.dll", importc: "ConvertSidToStringSidW".}
+proc freeLocal(memory: pointer): pointer {.stdcall, dynlib: "kernel32.dll",
+  importc: "LocalFree".}
+
+proc processUserSidOf(process: Handle): string =
+  ## The string SID of the account `process` runs as: `TokenUser` of its
+  ## primary token, read through a handle opened with
+  ## PROCESS_QUERY_LIMITED_INFORMATION, which OpenProcessToken accepts
+  ## (https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocesstoken).
+  ## "" when it cannot be read.
+  const
+    TokenQuery = DWORD(0x0008)
+    TokenUserClass = cint(1)
+  var token: Handle
+  if openToken(process, TokenQuery, addr token) == 0:
+    return ""
+  defer: discard closeHandle(token)
+  var needed: DWORD
+  discard tokenInformation(token, TokenUserClass, nil, 0, addr needed)
+  if needed == 0:
+    return ""
+  var buffer = newSeq[byte](int(needed))
+  if tokenInformation(token, TokenUserClass, addr buffer[0], needed,
+      addr needed) == 0:
+    return ""
+  # TOKEN_USER is { SID_AND_ATTRIBUTES User; }, whose first field is the
+  # PSID, pointing inside the same buffer.
+  var text: WideCString
+  if sidToText(cast[ptr pointer](addr buffer[0])[], addr text) == 0:
+    return ""
+  result = $text
+  discard freeLocal(cast[pointer](text))
 
 # Expected refusal texts. The daemon this control talks to is built from the
 # released reprobuild 0.2.36 bundle's `share/repro/src/runquota`, which
@@ -85,8 +123,32 @@ proc main() =
     "QueryFullProcessImageNameW failed: Windows error " & $osLastError().int32
   doAssert absolutePath($image).toLowerAscii() == absolutePath(paramStr(3)).toLowerAscii(),
     "pipe server image " & $image & " is not the expected daemon " & paramStr(3)
+  # WHO OWNS THE PIPE. The pid above is a connection attribute the named
+  # pipe file system records, and a server can make it report another
+  # process (J. Forshaw, "Windows Exploitation Tricks: Spoofing Named Pipe
+  # Client PID", Project Zero, 2019). The owner of the pipe object, read
+  # from the handle this process holds with GetSecurityInfo
+  # (runquota_host_windows `kernelObjectOwnerSid`, runquota 1b601a7f), is
+  # fixed when the first instance is created. It must be the account the
+  # just-built daemon runs as. An elevated process that creates an object
+  # without naming an owner gives it BUILTIN\Administrators (S-1-5-32-544)
+  # as its owner, so on an elevated runner this holds only with a runquota
+  # whose daemon names its own account as the pipe's owner (the shared-pipe
+  # owner and DACL fix).
+  let (pipeOwner, ownerError) =
+    kernelObjectOwnerSid(Handle(client.connection.pipeHandle))
+  doAssert ownerError == 0,
+    "GetSecurityInfo on the pipe failed: Windows error " & $ownerError
+  let serverSid = processUserSidOf(server)
+  doAssert serverSid.len > 0,
+    "could not read the account of pipe server pid " & $serverPid &
+    ": Windows error " & $osLastError().int32
+  doAssert pipeOwner.toUpperAscii == serverSid.toUpperAscii,
+    "pipe owned by " & pipeOwner & ", but its server pid " & $serverPid &
+    " runs as " & serverSid
   echo "actual daemon pid=", serverPid, " creation=", created.dwHighDateTime,
-    ":", created.dwLowDateTime, " image=", $image
+    ":", created.dwLowDateTime, " image=", $image, " account=", serverSid,
+    " pipe owner=", pipeOwner
   var session = client.registerSession("trace-quota-bootstrap-control", "1")
   defer: session.closeSession()
   var lease = session.requestLease(resourceRequest("trace-quota-positive", milliCpu(1), bytes(4096)))
@@ -150,28 +212,24 @@ proc main() =
   let missing = endpointForPath(paramStr(2))
   doAssert missing.kind == endpointNamedPipe and missing.path == paramStr(2),
     "missing endpoint resolved to " & $missing.kind & " " & missing.path
-  # What the pinned client raises for it. `connect` (runquota_client.nim:205
-  # at 83d89e58) opens the transport with `connectEndpoint` before any RQSP
-  # byte is sent, and the named-pipe arm (runquota_ipc.nim:1715-1758) calls
-  # `CreateFileW(..., OPEN_EXISTING)` once. Only ERROR_PIPE_BUSY (231) is
-  # retried through `WaitNamedPipeW`; every other error goes straight to
-  # `raiseLastWinError` (runquota_ipc.nim:1638-1639), which is
-  #   raise newException(OSError, prefix & ": Windows error " & $osLastError().int32)
-  # So the exception is a plain `OSError` (not `EndpointTrustError`, not
-  # `RunQuotaClientError`), its `errorCode` field is LEFT AT ITS DEFAULT 0, and
-  # the Windows code exists only in the message. Opening a pipe name with no
-  # server instance fails with ERROR_FILE_NOT_FOUND (2): CreateFileW,
+  # What the client raises for it. `connect` opens the transport with
+  # `connectEndpoint` before any RQSP byte is sent, and the named-pipe arm
+  # calls `CreateFileW(..., OPEN_EXISTING)` once; only ERROR_PIPE_BUSY (231)
+  # is retried through `WaitNamedPipeW`. Every other error goes to
+  # `raiseLastWinError`, which since runquota 016258b1 is
+  #   raiseOSError(osLastError(), "CreateFileW failed for " & path)
+  # so the exception is a plain `OSError` whose `errorCode` IS the Windows
+  # code, and whose message is the system's text for it followed by
+  # "Additional info: " and the call that failed
+  # (https://nim-lang.org/docs/oserrors.html#raiseOSError%2COSErrorCode%2Cstring).
+  # The system text is localized, so only the suffix is compared. Opening a
+  # pipe name with no server instance fails with ERROR_FILE_NOT_FOUND (2):
+  # CreateFileW,
   # https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
   # ("Pipes"), and the code table,
   # https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-.
-  # `WaitNamedPipeW` is never reached for it -- and would return at once
-  # anyway when no instance exists,
-  # https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-waitnamedpipea.
-  # The earlier `errorCode == 2` assertion could therefore never hold against
-  # this client; the code is asserted through the exact message instead.
   const MissingCode = 2 # ERROR_FILE_NOT_FOUND
-  let expectedMissing = "CreateFileW failed for " & missing.path &
-    ": Windows error " & $MissingCode
+  let expectedSuffix = "Additional info: CreateFileW failed for " & missing.path
   var missingDenied = false
   try:
     var unexpected = connect(missing)
@@ -179,11 +237,12 @@ proc main() =
   except OSError as error:
     doAssert error.name == "OSError",
       "missing endpoint raised " & $error.name & ": " & error.msg
-    doAssert int(error.errorCode) == 0,
+    doAssert int(error.errorCode) == MissingCode,
       "missing endpoint OSError carried errorCode " & $int(error.errorCode) &
-      " (the pinned raiseLastWinError leaves it 0): " & error.msg
-    doAssert error.msg == expectedMissing,
-      "missing endpoint: got \"" & error.msg & "\", expected \"" & expectedMissing & "\""
+      ", expected " & $MissingCode & ": " & error.msg
+    doAssert error.msg.endsWith(expectedSuffix),
+      "missing endpoint: got \"" & error.msg & "\", expected it to end with \"" &
+      expectedSuffix & "\""
     missingDenied = true
   doAssert missingDenied, "connecting to the missing endpoint " & missing.path & " succeeded"
   # The missing endpoint is a distinct launcher-owned random name; no shared
