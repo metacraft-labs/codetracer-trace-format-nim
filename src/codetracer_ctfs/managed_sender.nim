@@ -3,7 +3,11 @@ import ./trace_storage_config
 
 type
   ManagedUploadKind* = enum
-    mukMcrSlice, mukMaterializedArtifact, mukManifest
+    mukMcrSlice, mukMaterializedArtifact, mukManifest,
+    mukFileObject
+      ## A whole file the recording's replay maps, stored once per recording
+      ## under `<prefix>/cas/files/<2 hex>/<32 hex>` (`objectKey` is that
+      ## relative path; `fileObjectRelativePath`), beside the slices.
 
   ManagedUploadObject* = object
     objectKey*: string
@@ -83,6 +87,10 @@ method uploadManifest*(backend: ManagedSenderBackend,
     item: ManagedUploadObject): tuple[ok: bool, receipt: ManagedUploadReceipt, err: ManagedSenderError] {.base.} =
   (false, ManagedUploadReceipt(), ManagedSenderError(retryable: false, message: "uploadManifest not implemented"))
 
+method uploadFileObject*(backend: ManagedSenderBackend,
+    item: ManagedUploadObject): tuple[ok: bool, receipt: ManagedUploadReceipt, err: ManagedSenderError] {.base.} =
+  (false, ManagedUploadReceipt(), ManagedSenderError(retryable: false, message: "uploadFileObject not implemented"))
+
 method finalize*(backend: ManagedSenderBackend,
     request: ManagedFinalizeRequest): tuple[ok: bool, err: ManagedSenderError] {.base.} =
   (false, ManagedSenderError(retryable: false, message: "finalize not implemented"))
@@ -155,6 +163,7 @@ proc uploadWithBackend*(
     of mukMcrSlice: backend.uploadSlice(item)
     of mukMaterializedArtifact: backend.uploadMaterializedArtifact(item)
     of mukManifest: backend.uploadManifest(item)
+    of mukFileObject: backend.uploadFileObject(item)
 
   if response.ok:
     state.objects[item.objectKey].receipt = some(response.receipt)

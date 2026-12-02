@@ -449,6 +449,77 @@ try:
         check objects[r.receipt.objectKey]["sha256"].getStr() == up.items[i].sha256
         check objects[r.receipt.objectKey]["length"].getInt() == int(up.items[i].contentLength)
 
+    for (methodName, route) in [(SliceUploadPresignedUrl, "/file-object-upload-url"),
+                                (SliceUploadLocalStorage, "0123456789abcdef0123456789abcdef")]:
+      test "file objects (" & methodName & "): stored once under cas/files/, named in the finalize, read back":
+        # A recording's file objects (the files its replay maps, named by
+        # their xxh3-128 digest) go once each to `<prefix>cas/files/<2>/<32>`
+        # beside the slices, by the session's method, and the finalize names
+        # them in `fileObjects` with the path a reader writes them to. The
+        # stand-in finalizes only when each stored object has the declared
+        # length and SHA-256, as the trace-storage service does.
+        let tag = "fileobj-" & methodName
+        let standin = startStandin(tag, methodName)
+        let up = uploadTwoSlices(standin, tag)
+        var state = up.state
+        const digest = "0123456789abcdef0123456789abcdef"
+        let path = sliceFile(tag & "-program.bin", 70_001)
+        let item = ManagedUploadObject(objectKey: fileObjectRelativePath(digest), localPath: path,
+          contentLength: uint64(getFileSize(path)), sha256: sha256Hex(path), kind: mukFileObject)
+        let first = state.uploadWithBackend(up.backend, item)
+        check first.ok
+        check first.receipt.objectKey.endsWith("/slices/cas/files/01/" & digest)
+        # A second upload of the same object is not sent again.
+        let second = state.uploadWithBackend(up.backend, item)
+        check second.ok
+        # Exactly one write of it reached the trace-storage service's side: one presign,
+        # or one local-storage PUT (whose path names the digest).
+        check standin.requestsTo(route).len == 1
+        var request = finalizeRequest(receiptsOf(up))
+        request.manifest.source.fileObjects.add PlacedObject(objectId: first.receipt.objectKey,
+          sizeBytes: item.contentLength, sha256: item.sha256, upload: usUploaded, dataState: dsRetained)
+        let body = up.backend.finalizePayloadJson(request)
+        let named = body["recordingManifest"]["fileObjects"]
+        check named.len == 1
+        check named[0]["objectKey"].getStr() == first.receipt.objectKey
+        check named[0]["relativePath"].getStr() == "cas/files/01/" & digest
+        check named[0]["contentHash"].getStr() == "sha256:" & item.sha256
+        check state.finalizeManagedUpload(up.backend, request).ok
+        let objects = standin.getJson("/_test/objects")
+        check objects[first.receipt.objectKey]["sha256"].getStr() == item.sha256
+        check objects[first.receipt.objectKey]["length"].getInt() == int(item.contentLength)
+
+    test "a file object whose stored bytes are not the declared ones is not finalized":
+      # Vacuity guard for the read-back above: the finalize does check the
+      # file object, so a manifest declaring another SHA-256 is refused.
+      let standin = startStandin("fileobj-mismatch", SliceUploadLocalStorage)
+      let up = uploadTwoSlices(standin, "fileobj-mismatch")
+      var state = up.state
+      const digest = "fedcba9876543210fedcba9876543210"
+      let path = sliceFile("fileobj-mismatch-program.bin", 5000)
+      let item = ManagedUploadObject(objectKey: fileObjectRelativePath(digest), localPath: path,
+        contentLength: uint64(getFileSize(path)), sha256: sha256Hex(path), kind: mukFileObject)
+      let sent = state.uploadWithBackend(up.backend, item)
+      check sent.ok
+      var request = finalizeRequest(receiptsOf(up))
+      request.manifest.source.fileObjects.add PlacedObject(objectId: sent.receipt.objectKey,
+        sizeBytes: item.contentLength, sha256: repeat('0', 64), upload: usUploaded, dataState: dsRetained)
+      let finalized = state.finalizeManagedUpload(up.backend, request)
+      check not finalized.ok
+      check "slice_content_mismatch" in finalized.err.message
+
+    test "a file object key that names no digest is refused before any request":
+      let standin = startStandin("fileobj-badkey", SliceUploadPresignedUrl)
+      let backend = backendFor(standin)
+      var state = initManagedSenderState("routes-fileobj-badkey")
+      let path = sliceFile("fileobj-badkey.bin", 100)
+      let item = ManagedUploadObject(objectKey: "cas/files/01/NOTHEX", localPath: path,
+        contentLength: 100, sha256: sha256Hex(path), kind: mukFileObject)
+      let sent = state.uploadWithBackend(backend, item)
+      check not sent.ok
+      check not sent.err.retryable
+      check standin.requestsTo("/api/v1/").len == 0
+
     test "the stand-in waits out a MinIO 503 after readiness, and its bucket takes an upload":
       # MinIO can answer `/minio/health/ready` and still refuse requests 503
       # `XMinioServerNotInitialized` for a moment, most often on a loaded

@@ -1,4 +1,4 @@
-import std/[json, options]
+import std/[json, options, strutils]
 
 const traceStorageSchema* = "codetracer.trace-storage.v1"
 
@@ -137,6 +137,16 @@ type
     artifact*: PlacedObject
     artifacts*: seq[PlacedObject]
     replayStart*: ReplayStart
+    fileObjects*: seq[PlacedObject]
+      ## The recording's file objects (JSON `file_objects`): each a whole
+      ## file the recording's replay maps, stored once per recording beside
+      ## its segments and named by the content hash its `filemap.bin` entry
+      ## records. Its `objectId` ends in `fileObjectRelativePath(digest)`
+      ## (`cas/files/<2 hex>/<32 hex>`), the layout a replay reads beside
+      ## the trace. A split recording needs them where the recorded files
+      ## are not readable: its segments carry the content hashes only.
+      ## Optional and additive: absent in a manifest from before the field,
+      ## and ignored by a reader that does not know it.
 
   RetryState* = object
     attempt*: int
@@ -162,6 +172,41 @@ type
     finalize*: FinalizeState
     retention*: DataState
     replication*: ReplicationState
+
+const
+  FileObjectsDir* = "cas/files"
+    ## Where a recording's file objects lie relative to its trace, and under
+    ## its upload's key prefix: `cas/files/<first 2 hex>/<32 hex>`, the
+    ## content-addressed file-object layout every file-object store uses.
+
+proc isLowerHexDigest*(digest: string): bool =
+  ## Whether `digest` is a 128-bit digest in lower-case hex (32 digits).
+  if digest.len != 32:
+    return false
+  for c in digest:
+    if c notin {'0' .. '9', 'a' .. 'f'}:
+      return false
+  true
+
+proc fileObjectRelativePath*(digest: string): string =
+  ## `cas/files/<first 2 hex>/<32 hex>` for a 32-digit lower-case hex
+  ## xxh3-128 digest. Raises `ValueError` for anything else, so no caller can
+  ## build a path from an unchecked string.
+  if not digest.isLowerHexDigest():
+    raise newException(ValueError, "a file object digest is 32 lower-case hex digits, not: " & digest)
+  FileObjectsDir & "/" & digest[0 .. 1] & "/" & digest
+
+proc fileObjectDigest*(objectId: string): Option[string] =
+  ## The digest a file object's id names: the id ends in
+  ## `fileObjectRelativePath(digest)`. `none` for an id that does not.
+  let parts = objectId.split('/')
+  if parts.len < 4:
+    return none(string)
+  let digest = parts[^1]
+  if not digest.isLowerHexDigest() or parts[^2] != digest[0 .. 1] or
+      parts[^3] != "files" or parts[^4] != "cas":
+    return none(string)
+  some(digest)
 
 proc requiredObject(parent: JsonNode, key: string): JsonNode =
   if parent.kind != JObject or not parent.hasKey(key) or parent[key].kind != JObject:
@@ -468,6 +513,16 @@ proc parseTraceSource(node: JsonNode): TraceSource =
       for artifact in node["artifacts"]:
         result.artifacts.add(parsePlacedObject(artifact))
     result.replayStart = parseReplayStart(node.requiredObject("replay_start"))
+  # Optional for every kind: a manifest from before the field has none.
+  if node.hasKey("file_objects"):
+    if node["file_objects"].kind != JArray:
+      raise newException(ValueError, "file_objects must be an array")
+    for fileObject in node["file_objects"]:
+      let placed = parsePlacedObject(fileObject)
+      if placed.objectId.fileObjectDigest().isNone:
+        raise newException(ValueError,
+          "a file object's object_id must end in cas/files/<2 hex>/<32 hex>: " & placed.objectId)
+      result.fileObjects.add(placed)
 
 proc parseRetryState(node: JsonNode): RetryState =
   RetryState(
@@ -665,6 +720,13 @@ proc toJson*(source: TraceSource): JsonNode =
         artifacts.add(artifact.toJson())
       result["artifacts"] = artifacts
     result["replay_start"] = source.replayStart.toJson()
+  # Written only when there are file objects, so a manifest without them
+  # stays byte-for-byte what an older writer wrote.
+  if source.fileObjects.len > 0:
+    let fileObjects = newJArray()
+    for fileObject in source.fileObjects:
+      fileObjects.add(fileObject.toJson())
+    result["file_objects"] = fileObjects
 
 proc toJson*(retry: RetryState): JsonNode =
   %*{

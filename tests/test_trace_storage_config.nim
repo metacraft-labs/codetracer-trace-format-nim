@@ -7,7 +7,7 @@
 ## the Rust implementation, and reads them as that implementation does, are
 ## cross-implementation checks; they live in codetracer-trace-format-conformance.
 
-import std/[options, strformat, unittest]
+import std/[options, strformat, strutils, unittest]
 
 import codetracer_ctfs/trace_storage_config
 import codetracer_ctfs/trace_storage_reader
@@ -206,3 +206,54 @@ suite "shared trace storage config":
       check reparsed.lifecycle == testCase.expectedLifecycle
       check reparsed.source.file.upload == testCase.expectedUpload
       check reparsed.finalize.idempotencyKey == testCase.idempotencyKey
+
+suite "the manifest's file objects":
+  # A split recording's file objects (`TraceSource.fileObjects`, JSON
+  # `file_objects`): additive, so a manifest without the field parses as
+  # before and a manifest without file objects is written as before; one with
+  # them round-trips, and an object id that names no digest is refused.
+  const digest = "b4453a2642aa01c472233bd68b73735a"
+
+  proc splitManifest(fileObjects: seq[PlacedObject]): TraceStorageManifest =
+    result = shardedManifest("split", 0)
+    result.source = TraceSource(kind: tskSplitCtfs,
+      segments: @[CtfsSegment(index: 0, geidStart: 0, geidEnd: 9,
+        file: placedObject("traces/t/s/slices/slice_0000.ct", "store-a"))],
+      fileObjects: fileObjects)
+
+  test "a manifest from before the field parses with no file objects":
+    let manifest = parseTraceStorageManifest(manifestJson("uploaded", "uploaded",
+      "retained", 0, "", "", false, "", "finalize-old"))
+    check manifest.source.fileObjects.len == 0
+    check "file_objects" notin manifest.toJsonString()
+
+  test "file objects round-trip under file_objects":
+    let fileObject = placedObject("traces/t/s/slices/" & fileObjectRelativePath(digest), "store-a")
+    let manifest = splitManifest(@[fileObject])
+    let json = manifest.toJsonString()
+    check "\"file_objects\"" in json
+    let reparsed = parseTraceStorageManifest(json)
+    check reparsed.source.kind == tskSplitCtfs
+    check reparsed.source.segments.len == 1
+    check reparsed.source.fileObjects.len == 1
+    check reparsed.source.fileObjects[0].objectId == fileObject.objectId
+    check reparsed.source.fileObjects[0].sizeBytes == fileObject.sizeBytes
+    check reparsed.source.fileObjects[0].sha256 == fileObject.sha256
+    check reparsed.source.fileObjects[0].objectId.fileObjectDigest() == some(digest)
+
+  test "the file-object layout: cas/files/<2 hex>/<32 hex>, and nothing else":
+    check fileObjectRelativePath(digest) == "cas/files/b4/" & digest
+    check fileObjectDigest("traces/t/s/slices/cas/files/b4/" & digest) == some(digest)
+    check fileObjectDigest("cas/files/b4/" & digest) == some(digest)
+    check fileObjectDigest("traces/t/s/slices/cas/files/b5/" & digest).isNone
+    check fileObjectDigest("traces/t/s/slices/" & digest).isNone
+    check fileObjectDigest("cas/files/B4/B4453A2642AA01C472233BD68B73735A").isNone
+    expect ValueError:
+      discard fileObjectRelativePath("../../etc/passwd")
+    expect ValueError:
+      discard fileObjectRelativePath(digest[0 .. 30])
+
+  test "a file object whose id names no digest is refused":
+    var manifest = splitManifest(@[placedObject("traces/t/s/slices/program.bin", "store-a")])
+    expect ValueError:
+      discard parseTraceStorageManifest(manifest.toJsonString())
