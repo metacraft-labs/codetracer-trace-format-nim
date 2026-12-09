@@ -9,16 +9,15 @@
     # The toolchain source shared by the CodeTracer trace-format repositories,
     # so the Nim and Rust implementations of the format are built with one
     # pinned compiler set rather than two.
-    codetracer-toolchains = {
-      url = "github:metacraft-labs/nix-codetracer-toolchains";
-      # microvm.nix (reached through devops-modules) takes its `spectrum`
-      # input from spectrum-os.org, a single host with no mirror of record.
-      # Only microvm's cloud-hypervisor-graphics overlay reads it, and nothing
-      # here uses that, but `nix flake archive` fetches every locked input:
-      # when that host is unreachable, the conformance suite's source
-      # constructor fails. Point it at this flake's own source instead.
-      inputs.nixos-modules.inputs.microvm.inputs.spectrum.follows = "";
-    };
+    # `/agents`, like codetracer's pin of this repository: the toolchains'
+    # fixes land there before they are promoted to `dev`. No input override
+    # reaches into it. microvm's spectrum-os.org input, which `nix flake
+    # archive` would fetch, is already dropped by the devops-modules it locks
+    # (devops-modules ff5e572), and an override two or more inputs deep
+    # (`inputs.nixos-modules.inputs.microvm.inputs.spectrum.follows`) cannot
+    # be read by Nix 2.28.5, which consumers evaluate this flake with
+    # (tests/test_flake_evaluates_with_oldest_nix.sh).
+    codetracer-toolchains.url = "github:metacraft-labs/nix-codetracer-toolchains/agents";
     nixpkgs.follows = "codetracer-toolchains/nixpkgs";
 
     flake-parts = {
