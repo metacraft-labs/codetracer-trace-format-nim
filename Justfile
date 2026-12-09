@@ -175,6 +175,13 @@ test-dev-shell:
 test-flake-check-lint-hook:
     bash tests/test_flake_check_lint_hook.sh
 
+# The oldest Nix that consumes this flake (2.28.5, the one reprobuild's
+# develop mode evaluates it with) reads the committed lock and locks a
+# consumer of this checkout, and the lock has no spectrum node. Runs Nix
+# itself, so it is not part of `test`; CI runs it beside `test-dev-shell`.
+test-flake-oldest-nix:
+    bash tests/test_flake_evaluates_with_oldest_nix.sh
+
 # The inherited Git authentication guard of ci/reconcile-checkout-templates.py
 # admits exactly the job credential setup-nix exports and refuses every other
 # numbered configuration. Runs the real script end to end with real Git; CI
