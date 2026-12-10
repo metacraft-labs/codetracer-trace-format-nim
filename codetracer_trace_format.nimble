@@ -169,6 +169,11 @@ task test, "Run all tests":
   exec "nim c -r tests/test_golden_fixtures.nim"
   exec "nim c -r tests/test_cross_compat.nim"
   exec "nim c -r tests/test_xxh64.nim"
+  # pathhash.dat: XXH3-128 reference vectors, the member written with every
+  # paths.dat record, and the reader's pathHash / count refusal.
+  exec "nim c -r tests/test_xxh3.nim"
+  exec "nim c -r -p:src tests/test_pathhash_written_with_path_record.nim"
+  exec "nim c -r -p:src tests/test_pathhash_reader.nim"
   # -d:release: the scale ladder builds a 100k-key index; a debug build
   # turns that measurement into a multi-minute wait for no extra coverage.
   exec "nim c -r -d:release tests/test_corrmark_builder.nim"
