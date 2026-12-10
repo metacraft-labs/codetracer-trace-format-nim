@@ -269,12 +269,13 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
 
   # Flush the mapping block(s) when streaming so the data block pointer
   # is visible to concurrent readers and persists in the final file: the
-  # root, the chain block whose pointer this walk set, and the block of the
-  # level the walk descends from. Nothing else flushes a chain block other
-  # than the root once its own level is full, so when the crossing falls in a
-  # later publication than that level's last insert, the chain pointer to
-  # level 3 or deeper would otherwise never reach the file, not even at
-  # `closeCtfs`.
+  # root, the previous level's block when this walk wrote the chain pointer
+  # into it, and the block of the level the walk descends from. A level's
+  # inserts flush its block, but the chain pointer goes in only after the
+  # level's last insert, possibly in a later publication; unflushed, the
+  # pointer to level 3 or deeper could stay out of the file through
+  # `closeCtfs`, which writes only the blocks marked since the last
+  # publication.
   if res.isOk and c.streaming:
     c.flushBlock(rootBlock)
     if chainedFrom != 0 and chainedFrom != rootBlock:

@@ -200,7 +200,9 @@ proc test_a_chain_pointer_set_in_a_later_publication_is_published_at_every_level
   ## of level k sets the chain pointer of the level-(k-1) block, which an
   ## earlier publication wrote. Placed sparsely, as in
   ## `test_every_level_up_to_five_is_addressable`, with a publication after
-  ## each index, and each index resolved through the file as it stands then.
+  ## each index, and each index resolved through the file's bytes as they
+  ## stand then, with `lookupDataBlock`: a sparse member cannot be read whole
+  ## through `readInternalFile`, which the level-3 case above already uses.
   let path = tmpPath("chains")
   var c = createCtfsStreaming(path, blockSize = 1024).get()
   let usable = c.usableEntries()
