@@ -14,7 +14,6 @@ when defined(nimPreviewSlimSystem):
 ## Used for: paths.dat/off, funcs.dat/off, types.dat/off, varnames.dat/off.
 
 import std/[tables, options]
-import std/strutils
 import results
 import ../codetracer_ctfs/types
 import ../codetracer_ctfs/variable_record_table
@@ -41,23 +40,40 @@ proc initInterningTableWriter*(ctfs: var Ctfs, baseName: string): Result[Interni
     nextId: 0
   ))
 
-const InterningUnitSeparator* = '\x1f'
-  ## ASCII unit separator (0x1f). Never a valid byte in a path or identifier,
-  ## so it is used to join the qualifier and the bare name inside a single
-  ## interning payload: ``qualifier & US & name``. See spec
+const InterningQualifiedMarker* = '\x00'
+  ## First byte of a QUALIFIED interning payload. A payload is either:
+  ##
+  ## - bare: the name's bytes, verbatim, whenever the name does not begin
+  ##   with 0x00 — every unqualified entry, so a single-producer trace is
+  ##   unchanged;
+  ## - qualified: ``0x00``, the qualifier's length as an unsigned LEB128,
+  ##   the qualifier's bytes, then the name's bytes to the end of the
+  ##   payload.
+  ##
+  ## A bare name that itself begins with 0x00 is stored in the qualified
+  ## form with an empty qualifier, so the first byte alone tells the two
+  ## apart. Neither form reserves any byte of the name: a path may contain
+  ## 0x1f, or any other byte, and reads back whole. See spec
   ## ``Interning-Table-Coexistence.md`` §3.
 
 proc qualifiedPayload*(qualifier, name: string): string =
   ## Build the stored payload for a fully-qualified interning key.
   ##
-  ## When ``qualifier == ""`` the BARE ``name`` is returned (no separator) —
-  ## this is what guarantees byte-identical output to the pre-qualifier format
-  ## for every existing/standalone trace. Otherwise the payload is
-  ## ``qualifier & US & name``.
-  if qualifier.len == 0:
-    name
-  else:
-    qualifier & InterningUnitSeparator & name
+  ## When ``qualifier == ""`` and ``name`` does not begin with 0x00 the BARE
+  ## ``name`` is returned — this is what guarantees byte-identical output to
+  ## the pre-qualifier format for every existing/standalone trace. Otherwise
+  ## the payload is the qualified form (``InterningQualifiedMarker``).
+  if qualifier.len == 0 and
+      (name.len == 0 or name[0] != InterningQualifiedMarker):
+    return name
+  var lenBytes: seq[byte] = @[]
+  encodeVarint(uint64(qualifier.len), lenBytes)
+  result = newStringOfCap(1 + lenBytes.len + qualifier.len + name.len)
+  result.add(InterningQualifiedMarker)
+  for b in lenBytes:
+    result.add(char(b))
+  result.add(qualifier)
+  result.add(name)
 
 proc ensureQualifiedId*(ctfs: var Ctfs, it: var InterningTableWriter,
     qualifier, name: string): Result[uint64, string] =
@@ -82,8 +98,11 @@ proc ensureQualifiedId*(ctfs: var Ctfs, it: var InterningTableWriter,
       else:
         it.lookup[payload] = id
         ok(id)
-  # An empty qualifier's payload is the name itself, looked up without a copy.
-  if qualifier.len == 0:
+  # An empty qualifier's payload is the name itself, looked up without a copy
+  # (unless the name begins with the qualified marker; see
+  # ``qualifiedPayload``).
+  if qualifier.len == 0 and
+      (name.len == 0 or name[0] != InterningQualifiedMarker):
     ensurePayload(name)
   else:
     let payload = qualifiedPayload(qualifier, name)
@@ -250,8 +269,8 @@ proc ensureQualifiedPathIdWithLineCount*(ctfs: var Ctfs,
   ## bytes — the record spaces overlap.
   ##
   ## ``payload`` is the interning payload, so a qualified producer's
-  ## ``qualifier & US & path`` round-trips exactly as it does in the bare
-  ## layout (``qualifiedPayload`` / ``splitInterningPayload``); dedup is
+  ## ``(qualifier, path)`` round-trips exactly as it does in the bare
+  ## layout (``qualifiedPayload`` / ``decodeInterningPayload``); dedup is
   ## keyed on the same payload for the same reason.
   ##
   ## ``lineCount`` is the number of lines the file has, and it is what
@@ -447,19 +466,38 @@ proc readTypeById*(r: InterningTableReader, id: uint64):
   ## Read a `types.dat` record in its spec shape.
   decodeTypeRecord(?r.table.read(id))
 
-proc splitInterningPayload*(payload: string): tuple[qualifier, name: string] =
+proc decodeInterningPayload*(payload: string):
+    Result[tuple[qualifier, name: string], string] =
   ## Split a stored interning payload back into ``(qualifier, name)``.
   ##
-  ## Splits on the FIRST unit separator (0x1f): present ⇒ ``(qualifier, name)``;
-  ## absent ⇒ ``("", payload)``, the unqualified/single-producer case (every
-  ## existing trace). Only the first separator is significant — any further
-  ## 0x1f bytes are impossible in a well-formed payload but, if present, stay in
-  ## ``name`` rather than being lost.
-  let sep = payload.find(InterningUnitSeparator)
-  if sep < 0:
-    ("", payload)
-  else:
-    (payload[0 ..< sep], payload[sep + 1 .. ^1])
+  ## A payload that does not begin with ``InterningQualifiedMarker`` is a
+  ## bare name: ``("", payload)``, whatever bytes it contains. One that does
+  ## is ``0x00``, the qualifier's length (unsigned LEB128), the qualifier,
+  ## then the name. A qualified payload whose length is truncated or runs
+  ## past the end of the payload is refused rather than guessed at.
+  if payload.len == 0 or payload[0] != InterningQualifiedMarker:
+    return ok((qualifier: "", name: payload))
+  var pos = 1
+  let lenR = decodeVarint(payload.toOpenArrayByte(0, payload.len - 1), pos)
+  if lenR.isErr:
+    return err("qualified interning payload: qualifier length: " &
+      lenR.unsafeError)
+  let qualLen = lenR.unsafeGet()
+  if qualLen > uint64(payload.len - pos):
+    return err("qualified interning payload: qualifier length " & $qualLen &
+      " exceeds the " & $(payload.len - pos) & " byte(s) after it")
+  let qualEnd = pos + int(qualLen)
+  ok((qualifier: payload[pos ..< qualEnd], name: payload[qualEnd .. ^1]))
+
+proc splitInterningPayload*(payload: string):
+    tuple[qualifier, name: string] =
+  ## ``decodeInterningPayload`` with the tuple signature this proc has always
+  ## had, kept so existing callers compile unchanged. A qualified payload that
+  ## ``decodeInterningPayload`` refuses (truncated, or a length past its end)
+  ## is returned whole as a bare name; a caller that must tell the two apart
+  ## uses ``decodeInterningPayload``.
+  let r = decodeInterningPayload(payload)
+  if r.isOk: r.unsafeGet() else: (qualifier: "", name: payload)
 
 proc count*(r: InterningTableReader): uint64 = r.table.count()
 
