@@ -41,7 +41,8 @@
 ## without changing the existing native build graph.
 ##
 ## **libzstd.** ``test_ct_print_agreement``, ``test_logical_step_count``,
-## ``test_retired_streams_are_refused`` and
+## ``test_retired_streams_are_refused``,
+## ``test_unimplemented_encryption_is_refused`` and
 ## ``test_open_new_trace_reads_the_declared_root`` compile ct-print at
 ## runtime, through ``tests/ct_print_binary.nim``. On POSIX that supplies
 ## ``pkg-config --cflags/--libs libzstd``; the dev shell's
@@ -425,7 +426,8 @@ const testSpecs: seq[TestSpec] = @[
   # compiles `--mm:arc` here and gets `--nimMainPrefix:codetracerTraceWriter`
   # from `tests/config.nims` (see `TestSpec`).
   TestSpec(source: "tests/test_older_versions_are_refused.nim", binary: "build/test-bin/test_older_versions_are_refused", mm: "arc"),
-  TestSpec(source: "tests/test_unimplemented_encryption_is_refused.nim", binary: "build/test-bin/test_unimplemented_encryption_is_refused", mm: "arc"),
+  # Also compiles ct-print at runtime (`tests/ct_print_binary.nim`).
+  TestSpec(source: "tests/test_unimplemented_encryption_is_refused.nim", binary: "build/test-bin/test_unimplemented_encryption_is_refused", pool: CtPrintPool, mm: "arc", extraPaths: @["tests"]),
   TestSpec(source: "tests/test_line_only_orphan_carry_forward.nim", binary: "build/test-bin/test_line_only_orphan_carry_forward", mm: "arc"),
   TestSpec(source: "tests/test_orphan_call_args_step_location.nim", binary: "build/test-bin/test_orphan_call_args_step_location", mm: "arc"),
   TestSpec(source: "tests/test_pending_value_after_delta_column.nim", binary: "build/test-bin/test_pending_value_after_delta_column", mm: "arc"),
