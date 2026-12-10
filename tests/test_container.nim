@@ -23,7 +23,7 @@ proc test_encryption_max_shards_fields() {.raises: [].} =
   doAssert bytes[5] == 5, "version should be 5"
   doAssert bytes[6] == uint8(emAes256Gcm), "byte 6 should be encryption"
   doAssert bytes[7] == 4, "byte 7 should be max_shards"
-  doAssert readEncryptionMethod(bytes) == emAes256Gcm,
+  doAssert readEncryptionMethod(bytes).get() == emAes256Gcm,
     "encryption method should be aes256gcm"
   doAssert readMaxShards(bytes) == 4,
     "max_shards should be 4"

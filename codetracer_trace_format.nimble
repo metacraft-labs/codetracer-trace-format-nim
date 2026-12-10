@@ -283,6 +283,12 @@ task test, "Run all tests":
   # recorded lines. `include`s codetracer_trace_writer_ffi to drive
   # ct_reader_open, so it needs --mm:arc and the FFI's --nimMainPrefix.
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_older_versions_are_refused.nim"
+  # Every reader door refuses, at open, a container whose header byte 6
+  # (Encryption) declares AES-256-GCM, whose envelope this library does not
+  # implement, or a value outside the closed set, naming the value
+  # (ctfs-container.md §1, §1c); the same bytes with byte 6 = 0 open at every
+  # door. `include`s codetracer_trace_writer_ffi to drive ct_reader_open.
+  exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_unimplemented_encryption_is_refused.nim"
   # The same rule in the other direction, for the version AFTER 5: the doors
   # that read version 5 only (the legacy reader, the native-bundle detector)
   # refuse a container declaring the version-6 header by name, and the two

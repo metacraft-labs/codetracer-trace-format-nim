@@ -1274,10 +1274,11 @@ proc hasCtfsMagic*(data: openArray[byte]): bool =
 
 proc hasValidVersion*(data: openArray[byte]): bool =
   ## True when the version byte is 5, the version every door of this library
-  ## reads (`ctfs-container.md` §2, "Older versions are refused"). Callers
-  ## that report a refusal use `ctfsVersionError`, which names the version
-  ## found. Version 6 is read by the doors listed at `CtfsVersionV6`, which
-  ## gate on `ctfsReadableVersionError` instead.
+  ## reads (`ctfs-container.md` §2, "Older versions are refused"), and the
+  ## header declares no encryption (§1, `ctfsEncryptionError`). Callers that
+  ## report a refusal use `ctfsVersionError`, which names the value found.
+  ## Version 6 is read by the doors listed at `CtfsVersionV6`, which gate on
+  ## `ctfsReadableVersionError` instead.
   ctfsVersionError(data).len == 0
 
 # ---------------------------------------------------------------------------
@@ -1388,14 +1389,22 @@ proc checkV6Reserved*(data: openArray[byte]): Result[void, string] =
         "ctfs-container.md §1")
   ok()
 
-proc readEncryptionMethod*(data: openArray[byte]): CtfsEncryptionMethod =
-  ## Read the encryption method from a CTFS header (byte 6).
-  if data.len < 7:
-    return emNone
-  case data[6]
-  of 0: emNone
-  of 1: emAes256Gcm
-  else: emNone
+proc readEncryptionMethod*(data: openArray[byte]):
+    Result[CtfsEncryptionMethod, string] =
+  ## Parse the encryption method of a CTFS header (byte 6) against the CLOSED
+  ## set of `ctfs-container.md` §1: `0` (none) and `1` (AES-256-GCM). Any
+  ## other value is an error naming it and never `emNone` (§1c), and so is a
+  ## header too short to carry byte 6.
+  ##
+  ## This parses; it does not decide what a reader opens. Every door that
+  ## opens a container refuses `1` as well, since this library implements no
+  ## envelope (`ctfsEncryptionError`).
+  if data.len <= EncryptionOffset:
+    return err(ctfsEncryptionError(data))
+  case data[EncryptionOffset]
+  of 0'u8: ok(emNone)
+  of 1'u8: ok(emAes256Gcm)
+  else: err(encryptionValueRefusal(data[EncryptionOffset]))
 
 proc readMaxShards*(data: openArray[byte]): uint8 =
   ## Read the max_shards field from a CTFS header (byte 7).
@@ -1629,7 +1638,8 @@ proc containerBody(data: openArray[byte]): Result[ContainerBody, string] =
 
 proc checkReadableContainer*(data: openArray[byte]): Result[void, string] =
   ## Refuse, naming the value, a container whose members this library cannot
-  ## read: a version other than 5 and 6, a version-6 header §1c refuses, a
+  ## read: a version other than 5 and 6, an encryption it does not implement
+  ## (any but 0, `ctfsEncryptionError`), a version-6 header §1c refuses, a
   ## body still under a whole-file scheme, or a compact directory that fails
   ## one of §1d's checks. A reader opening a container calls it first, so a
   ## container it cannot read is refused rather than read as one with no

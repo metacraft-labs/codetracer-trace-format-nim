@@ -98,6 +98,9 @@ proc parseHeader(r: var LiveReader): Result[void, string] =
   let ver = h[5]
   if ver != CtfsVersion and ver != CtfsVersionV6:
     return err("container " & r.path & ": version " & $ver & " is not read")
+  let encryption = ctfsEncryptionError(h)
+  if encryption.len > 0:
+    return err("container " & r.path & ": " & encryption)
   if ver == CtfsVersionV6 and h[V6ProfileOffset] != 0'u8:
     return err("container " & r.path & ": a compact container is not followed")
   r.headerSize = if ver == CtfsVersionV6: V6HeaderSize else: 16

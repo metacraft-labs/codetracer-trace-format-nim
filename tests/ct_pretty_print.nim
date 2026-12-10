@@ -229,8 +229,9 @@ proc prettyPrintCtfsHeader(data: openArray[byte]): seq[string] =
   # Version
   result.add("version: " & $data[5])
   # Encryption
+  # A value outside the closed set is printed as the refusal that names it.
   let enc = readEncryptionMethod(data)
-  result.add("encryption: " & $enc)
+  result.add("encryption: " & (if enc.isOk: $enc.get() else: enc.error))
   # Max shards
   result.add("max_shards: " & $readMaxShards(data))
   # Block size

@@ -425,6 +425,7 @@ const testSpecs: seq[TestSpec] = @[
   # compiles `--mm:arc` here and gets `--nimMainPrefix:codetracerTraceWriter`
   # from `tests/config.nims` (see `TestSpec`).
   TestSpec(source: "tests/test_older_versions_are_refused.nim", binary: "build/test-bin/test_older_versions_are_refused", mm: "arc"),
+  TestSpec(source: "tests/test_unimplemented_encryption_is_refused.nim", binary: "build/test-bin/test_unimplemented_encryption_is_refused", mm: "arc"),
   TestSpec(source: "tests/test_line_only_orphan_carry_forward.nim", binary: "build/test-bin/test_line_only_orphan_carry_forward", mm: "arc"),
   TestSpec(source: "tests/test_orphan_call_args_step_location.nim", binary: "build/test-bin/test_orphan_call_args_step_location", mm: "arc"),
   TestSpec(source: "tests/test_pending_value_after_delta_column.nim", binary: "build/test-bin/test_pending_value_after_delta_column", mm: "arc"),

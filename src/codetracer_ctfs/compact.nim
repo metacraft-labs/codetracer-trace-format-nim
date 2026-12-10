@@ -295,6 +295,14 @@ proc reconstructImage*(stored: openArray[byte]): Result[seq[byte], string] =
   ## for a version-6 container under the zstd whole-file scheme
   ## (`ctfs-container.md` §1a), the bytes as they are otherwise. The image
   ## keeps the header, which still declares the scheme it was stored under.
+  ##
+  ## A container that declares an encryption this library does not implement
+  ## is refused first, naming the value (`ctfs-container.md` §1): its body is
+  ## opaque, and inflating it would report a zstd error for what is an
+  ## encryption the reader cannot undo.
+  let encryption = ctfsEncryptionError(stored)
+  if encryption.len > 0:
+    return err(encryption)
   let scheme = ? readWholeFileCompression(stored)
   if scheme == wfcNone:
     return ok(@stored)

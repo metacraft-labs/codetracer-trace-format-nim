@@ -108,10 +108,12 @@ proc openClosedCtfs*(path: string): Result[Ctfs, string] =
     return err(appendError(path,
       "is CTFS v" & $data[5] & "; appending is supported only for v" &
       $CtfsVersion & " containers, whose header byte layout this writer produced"))
-  if readEncryptionMethod(data) != emNone:
+  let encryption = ctfsEncryptionError(data)
+  if encryption.len > 0:
     return err(appendError(path,
-      "is encrypted; its block mapping is opaque without the key, so no " &
-      "internal file can be added"))
+      "is encrypted or declares an encryption this library does not " &
+      "implement; its block mapping is opaque without the key, so no " &
+      "internal file can be added: " & encryption))
 
   let blockSize = readU32LE(data, 8)
   let refusal = blockSizeRefusal(blockSize)

@@ -356,12 +356,47 @@ proc directDataBlock*(mapBlock: uint64): uint64 {.inline.} =
   ## The data block a tagged `MapBlock` names.
   mapBlock and not CtfsDirect
 
+const EncryptionOffset* = 6
+  ## Header byte 6, `Encryption` (`ctfs-container.md` §1).
+
+proc encryptionValueRefusal*(value: uint8): string =
+  ## The refusal of an `Encryption` value this library does not read, naming
+  ## it; "" for `0`. The set is CLOSED at `0` (none) and `1` (AES-256-GCM),
+  ## and §1 has a reader refuse any other value, and refuse `1` by name
+  ## unless it implements that scheme's envelope. This library implements no
+  ## envelope, so it reads `0` only. §1c: an unknown scheme is never `none`.
+  case value
+  of 0'u8: ""
+  of 1'u8: "CTFS container declares Encryption 1 (AES-256-GCM), whose " &
+    "envelope this reader does not implement: it reads unencrypted " &
+    "containers only (Encryption 0), and an encrypted container is opaque " &
+    "without its key (ctfs-container.md §1, §1c)"
+  else: "CTFS container declares Encryption " & $value & ", which is not " &
+    "in the closed set 0 (none), 1 (AES-256-GCM) (ctfs-container.md §1, §1c)"
+
+proc ctfsEncryptionError*(data: openArray[byte]): string =
+  ## Empty when the header of `data` declares `Encryption` 0 (none), the one
+  ## value this library reads; otherwise the refusal, naming the value
+  ## (`encryptionValueRefusal`). A header too short to carry byte 6 is a
+  ## refusal and not `0`: "the byte says 0" and "there is no byte" are
+  ## different facts (§1c).
+  ##
+  ## Both version gates below end with this check, so every door that opens
+  ## a container through them refuses an encryption it does not implement
+  ## before it reads anything the header does not cover.
+  if data.len <= EncryptionOffset:
+    return "CTFS header is " & $data.len & " bytes, too short to carry the " &
+      "Encryption byte at offset " & $EncryptionOffset & "; a missing " &
+      "byte is not Encryption 0 (none)"
+  encryptionValueRefusal(data[EncryptionOffset])
+
 proc ctfsReadableVersionError*(data: openArray[byte]): string =
   ## Empty when `data` carries a CTFS version a member can be read out of —
-  ## 5, or 6 in either profile (`ctfs-container.md` §1a); otherwise the
-  ## refusal, naming the version found and the ones read. The readers that
-  ## implement version 6 gate on this; `ctfsVersionError` is the gate of those
-  ## that read version 5 only.
+  ## 5, or 6 in either profile (`ctfs-container.md` §1a) — and declares no
+  ## encryption (`ctfsEncryptionError`); otherwise the refusal, naming the
+  ## version found and the ones read, or the encryption declared. The readers
+  ## that implement version 6 gate on this; `ctfsVersionError` is the gate of
+  ## those that read version 5 only.
   if data.len < 6:
     return "CTFS container too short for a header (" & $data.len & " bytes)"
   if data[5] != CtfsVersion and data[5] != CtfsVersionV6:
@@ -369,7 +404,7 @@ proc ctfsReadableVersionError*(data: openArray[byte]): string =
       "reader reads version " & $CtfsVersion & " and version " & $CtfsVersionV6 &
       " (older containers are re-recorded; ctfs-container.md §2, \"Older " &
       "versions are refused\")"
-  ""
+  ctfsEncryptionError(data)
 
 # TODO(ctfs-legacy-corpus): retire this note once the legacy published corpus is
 # re-produced.
@@ -399,16 +434,17 @@ proc ctfsReadableVersionError*(data: openArray[byte]): string =
 # `blocktracer/client/hydrate/engine-pin.txt`: the engine pin and the published
 # data move together, and the pin is never bumped on its own.
 proc ctfsVersionError*(data: openArray[byte]): string =
-  ## Empty when `data` carries the CTFS version this library reads (5);
-  ## otherwise the refusal, naming the version found and the one read
-  ## (`ctfs-container.md` §2, "Older versions are refused").
+  ## Empty when `data` carries the CTFS version this library reads (5) and
+  ## declares no encryption (`ctfsEncryptionError`); otherwise the refusal,
+  ## naming the version found and the one read (`ctfs-container.md` §2,
+  ## "Older versions are refused"), or the encryption declared (§1).
   if data.len < 6:
     return "CTFS container too short for a header (" & $data.len & " bytes)"
   if data[5] != CtfsVersion:
     return "CTFS container version " & $data[5] & " is not supported: this " &
       "reader reads version " & $CtfsVersion & " only (older containers are " &
       "re-recorded; ctfs-container.md §2, \"Older versions are refused\")"
-  ""
+  ctfsEncryptionError(data)
 
 proc rootDirectoryLayout*(data: openArray[byte]): tuple[entryStart: int, entryCount: uint32, error: string] =
   ## The root directory a full-profile container image declares, validated
