@@ -5,25 +5,63 @@ when defined(nimPreviewSlimSystem):
 
 ## Partial trace cache (.ctp) — local block-level caching for remote traces.
 ##
-## Blocks are fetched on demand via a callback-based fetcher interface.
-## The cache tracks which blocks are present locally and which are
-## permanent (exempt from eviction). Presence and permanent sets are
-## serialized as sorted u64 arrays for on-disk persistence.
+## Blocks are fetched on demand via a callback-based fetcher interface and
+## kept where `ctfs-container.md` §11 ("Where a cached block lives") puts
+## them, so that a `.ctp` one implementation writes is one another can read:
+##
+## - `blocks.dat` holds the fetched bytes, one `blockSize` slot per cached
+##   block; slot `k` is bytes `[k * blockSize, (k+1) * blockSize)`.
+## - `presence.idx` is an array of 16-byte `(remote_block: u64, slot: u64)`
+##   entries, little endian, sorted by `remote_block`.
+## - `permanent.idx` would be a sorted array of the remote block numbers
+##   (`u64`) that eviction skips. It is not written: the name is 13
+##   characters, one more than a CTFS member name can hold (§3), so no
+##   container can store it. The permanent set lives in memory, and
+##   `serializePermanentIdx` gives its bytes.
+##
+## A fetched block's bytes are written to its slot (a free one, or a new one
+## at the end of `blocks.dat`) before its entry exists, so an entry never
+## names a slot whose bytes are not written; eviction removes the entry
+## before the slot becomes free for reuse.
+##
+## A cache made with `initPartialTraceCache` lives in memory only. One opened
+## with `openPartialTraceCache` is bound to a `.ctp` file: it loads the file
+## if it exists, and `flush`/`close` write `blocks.dat` and `presence.idx`
+## back as a CTFS container (the permanent set is not persisted, see above).
+## The file is replaced whole, through a temporary file renamed over it, so
+## the `.ctp` on disk is always one consistent image of the cache: a crash
+## leaves the previous image, never an index that names a slot the image
+## does not hold.
 
 import results
-import std/[algorithm, sets, strutils, tables]
+import std/[algorithm, options, os, sets, strutils, tables]
+import ./types
+import ./container
+import ./checked_io
+
+export options
+
+const
+  BlocksMember* = "blocks.dat"
+  PresenceMember* = "presence.idx"
+  PresenceEntrySize* = 16
+    ## `(remote_block: u64, slot: u64)`, little endian.
 
 type
   BlockFetcher* = proc(blockId: uint64): Result[seq[byte], string] {.closure, raises: [].}
     ## Callback to fetch a block from the remote source.
     ## Returns blockSize bytes (one block) or an error.
 
+  PresenceEntry* = tuple[remoteBlock, slot: uint64]
+
   PartialTraceCache* = object
-    blocks: Table[uint64, seq[byte]]  ## In-memory block storage
-    presence: HashSet[uint64]          ## Block numbers we have locally
-    permanent: HashSet[uint64]         ## Block numbers exempt from eviction
-    fetcher: BlockFetcher              ## How to get missing blocks
-    maxCacheBytes*: uint64             ## Max cache size before eviction
+    blocksDat: seq[byte]              ## The `blocks.dat` image: the slots
+    presence: Table[uint64, uint64]   ## remote block -> its slot
+    freeSlots: seq[uint64]            ## Slots no entry names, for reuse
+    permanent: HashSet[uint64]        ## Block numbers exempt from eviction
+    fetcher: BlockFetcher             ## How to get missing blocks
+    path: string                      ## The `.ctp` file; "" in memory only
+    maxCacheBytes*: uint64            ## Max cache size before eviction
     blockSize*: int
     rootBlocks*: uint64
       ## Blocks `[0, rootBlocks)` are the container's root region, re-read at
@@ -33,10 +71,10 @@ type
 proc initPartialTraceCache*(fetcher: BlockFetcher,
     maxCacheBytes: uint64 = 256 * 1024 * 1024,
     blockSize: int = 4096): PartialTraceCache =
-  ## Create a new partial trace cache with the given fetcher callback.
+  ## Create a new, in-memory partial trace cache with the given fetcher
+  ## callback. `openPartialTraceCache` makes one backed by a `.ctp` file.
   PartialTraceCache(
-    blocks: initTable[uint64, seq[byte]](),
-    presence: initHashSet[uint64](),
+    presence: initTable[uint64, uint64](),
     permanent: initHashSet[uint64](),
     fetcher: fetcher,
     maxCacheBytes: maxCacheBytes,
@@ -47,32 +85,54 @@ proc hasBlock*(cache: PartialTraceCache, blockId: uint64): bool =
   ## Check whether a block is present in the local cache.
   blockId in cache.presence
 
-proc readLocalBlock(cache: PartialTraceCache, blockId: uint64): Result[seq[byte], string] =
-  ## Read a block from the in-memory store.
+proc slotOf*(cache: PartialTraceCache, blockId: uint64): Option[uint64] =
+  ## The `blocks.dat` slot holding remote block `blockId`, if it is cached.
   try:
-    if blockId in cache.blocks:
-      ok(cache.blocks[blockId])
-    else:
-      err("block " & $blockId & " not in local store")
+    if blockId in cache.presence:
+      return some(cache.presence[blockId])
   except KeyError:
-    err("block " & $blockId & " not in local store")
+    discard
+  none(uint64)
+
+proc slotCount(cache: PartialTraceCache): uint64 =
+  uint64(cache.blocksDat.len div cache.blockSize)
+
+proc readLocalBlock(cache: PartialTraceCache, blockId: uint64): Result[seq[byte], string] =
+  ## Read a block out of its `blocks.dat` slot.
+  let slot = cache.slotOf(blockId)
+  if slot.isNone:
+    return err("block " & $blockId & " not in local store")
+  let start = int(slot.get()) * cache.blockSize
+  ok(cache.blocksDat[start ..< start + cache.blockSize])
 
 proc storeBlock(cache: var PartialTraceCache, blockId: uint64,
-                data: seq[byte]): Result[void, string] =
-  ## Store a block in the in-memory store.
-  cache.blocks[blockId] = data
-  ok()
+                data: openArray[byte]) =
+  ## Write a fetched block to a slot, and only then add its entry: an entry
+  ## never names a slot whose bytes are not written (§11).
+  var slot: uint64
+  if cache.freeSlots.len > 0:
+    slot = cache.freeSlots.pop()
+  else:
+    slot = cache.slotCount()
+    cache.blocksDat.setLen(cache.blocksDat.len + cache.blockSize)
+  let start = int(slot) * cache.blockSize
+  copyMem(addr cache.blocksDat[start], unsafeAddr data[0], cache.blockSize)
+  cache.presence[blockId] = slot
 
 proc removeBlock(cache: var PartialTraceCache, blockId: uint64) =
-  ## Remove a block from the in-memory store.
-  cache.blocks.del(blockId)
+  ## Drop a block's entry first, and only then free its slot for reuse
+  ## (§11).
+  let slot = cache.slotOf(blockId)
+  if slot.isNone:
+    return
+  cache.presence.del(blockId)
+  cache.freeSlots.add slot.get()
 
 proc invalidate*(cache: var PartialTraceCache, blockIds: openArray[uint64]) =
   ## Drop blocks a revalidation found changed (a member's last partial data
   ## block and its mapping blocks, a keyed member's in-place blocks).
   for b in blockIds:
     if b in cache.presence and b notin cache.permanent:
-      cache.presence.excl b
       cache.removeBlock(b)
 
 proc fetchBlock*(cache: var PartialTraceCache, blockId: uint64): Result[seq[byte], string] =
@@ -94,8 +154,7 @@ proc fetchBlock*(cache: var PartialTraceCache, blockId: uint64): Result[seq[byte
       ", expected: " & $cache.blockSize)
 
   # Store locally
-  ?cache.storeBlock(blockId, data)
-  cache.presence.incl(blockId)
+  cache.storeBlock(blockId, data)
   ok(data)
 
 proc markPermanent*(cache: var PartialTraceCache, blockId: uint64) =
@@ -107,14 +166,13 @@ proc evict*(cache: var PartialTraceCache, targetBytes: uint64): int =
   ## Returns number of blocks evicted.
   var evicted = 0
   var toEvict: seq[uint64]
-  for blockId in cache.presence:
+  for blockId in cache.presence.keys:
     if blockId notin cache.permanent:
       toEvict.add(blockId)
 
   for blockId in toEvict:
     if uint64(cache.presence.len) * uint64(cache.blockSize) <= targetBytes:
       break
-    cache.presence.excl(blockId)
     cache.removeBlock(blockId)
     evicted += 1
   evicted
@@ -127,18 +185,32 @@ proc permanentCount*(cache: PartialTraceCache): int =
   ## Number of blocks marked as permanent.
   cache.permanent.len
 
-# --- Presence / permanent index serialization ---------------------------------
+# --- Index serialization --------------------------------------------------------
+
+proc putU64LE(res: var seq[byte], at: int, v: uint64) =
+  for j in 0 ..< 8:
+    res[at + j] = byte((v shr (j * 8)) and 0xFF)
+
+proc getU64LE(data: openArray[byte], at: int): uint64 =
+  for j in 0 ..< 8:
+    result = result or (uint64(data[at + j]) shl (j * 8))
+
+proc serializeBlocksDat*(cache: PartialTraceCache): seq[byte] =
+  ## The `blocks.dat` member: every slot, in slot order. A free slot keeps
+  ## the bytes it last held; no entry names it.
+  cache.blocksDat
 
 proc serializePresenceIdx*(cache: PartialTraceCache): seq[byte] =
-  ## Serialize presence.idx: sorted array of u64 block numbers (little-endian).
-  var sorted = newSeq[uint64]()
-  for blockId in cache.presence:
-    sorted.add(blockId)
+  ## Serialize presence.idx: `(remote_block: u64, slot: u64)` entries, little
+  ## endian, sorted by remote block.
+  var sorted = newSeq[PresenceEntry]()
+  for remote, slot in cache.presence:
+    sorted.add((remote, slot))
   sorted.sort()
-  var res = newSeq[byte](sorted.len * 8)
-  for i, blockId in sorted:
-    for j in 0 ..< 8:
-      res[i * 8 + j] = byte((blockId shr (j * 8)) and 0xFF)
+  var res = newSeq[byte](sorted.len * PresenceEntrySize)
+  for i, e in sorted:
+    res.putU64LE(i * PresenceEntrySize, e.remoteBlock)
+    res.putU64LE(i * PresenceEntrySize + 8, e.slot)
   res
 
 proc serializePermanentIdx*(cache: PartialTraceCache): seq[byte] =
@@ -149,21 +221,149 @@ proc serializePermanentIdx*(cache: PartialTraceCache): seq[byte] =
   sorted.sort()
   var res = newSeq[byte](sorted.len * 8)
   for i, blockId in sorted:
-    for j in 0 ..< 8:
-      res[i * 8 + j] = byte((blockId shr (j * 8)) and 0xFF)
+    res.putU64LE(i * 8, blockId)
   res
 
+proc loadPresenceEntries*(data: openArray[byte]):
+    Result[seq[PresenceEntry], string] =
+  ## Deserialize presence.idx, refusing one that is not a whole number of
+  ## entries or not strictly sorted by remote block.
+  if data.len mod PresenceEntrySize != 0:
+    return err("presence.idx is " & $data.len & " bytes, not a whole " &
+      "number of " & $PresenceEntrySize & "-byte entries")
+  var res = newSeq[PresenceEntry](data.len div PresenceEntrySize)
+  for i in 0 ..< res.len:
+    res[i] = (getU64LE(data, i * PresenceEntrySize),
+              getU64LE(data, i * PresenceEntrySize + 8))
+    if i > 0 and res[i].remoteBlock <= res[i - 1].remoteBlock:
+      return err("presence.idx is not sorted by remote block: entry " & $i &
+        " (" & $res[i].remoteBlock & ") follows " & $res[i - 1].remoteBlock)
+  ok(res)
+
 proc loadPresenceIdx*(data: openArray[byte]): HashSet[uint64] =
-  ## Deserialize a presence/permanent index from a sorted u64 LE array.
+  ## The remote block numbers a presence.idx holds (its 16-byte entries'
+  ## first words).
+  var res = initHashSet[uint64]()
+  var pos = 0
+  while pos + PresenceEntrySize <= data.len:
+    res.incl(getU64LE(data, pos))
+    pos += PresenceEntrySize
+  res
+
+proc loadPermanentIdx*(data: openArray[byte]): HashSet[uint64] =
+  ## Deserialize permanent.idx: a sorted u64 LE array of block numbers.
   var res = initHashSet[uint64]()
   var pos = 0
   while pos + 8 <= data.len:
-    var blockId: uint64 = 0
-    for j in 0 ..< 8:
-      blockId = blockId or (uint64(data[pos + j]) shl (j * 8))
-    res.incl(blockId)
+    res.incl(getU64LE(data, pos))
     pos += 8
   res
+
+# --- The .ctp file ---------------------------------------------------------------
+
+proc toCtp*(cache: PartialTraceCache): Result[seq[byte], string] =
+  ## The cache as a `.ctp` container image: `blocks.dat` is written before
+  ## `presence.idx`, the index that names its slots.
+  let containerBlockSize = uint32(cache.blockSize)
+  let refusal = blockSizeRefusal(containerBlockSize)
+  if refusal.len > 0:
+    return err("cannot write a .ctp: " & refusal)
+  var c = createCtfs(blockSize = containerBlockSize)
+  var blocksDat = ?c.addFile(BlocksMember)
+  var presence = ?c.addFile(PresenceMember)
+  if cache.blocksDat.len > 0:
+    ?c.writeToFile(blocksDat, cache.blocksDat)
+  let presenceBytes = cache.serializePresenceIdx()
+  if presenceBytes.len > 0:
+    ?c.writeToFile(presence, presenceBytes)
+  c.finishCtfs()
+
+proc ctpMember(data: openArray[byte], name: string,
+               geo: tuple[blockSize, maxEntries: uint32]):
+    Result[seq[byte], string] =
+  if not hasInternalFile(data, name, geo.maxEntries):
+    return err("not a .ctp: it has no member " & name)
+  readInternalFile(data, name, geo.blockSize, geo.maxEntries)
+
+proc loadCtp(cache: var PartialTraceCache,
+             data: openArray[byte]): Result[void, string] =
+  ## Load a `.ctp` image, refusing one whose index names a slot `blocks.dat`
+  ## does not hold, or names one slot twice.
+  ?checkReadableContainer(data)
+  let geo = declaredGeometry(data)
+  if int(geo.blockSize) != cache.blockSize:
+    return err("the .ctp caches " & $geo.blockSize & "-byte blocks, not " &
+      $cache.blockSize)
+  let blocksDat = ?ctpMember(data, BlocksMember, geo)
+  if blocksDat.len mod cache.blockSize != 0:
+    return err("blocks.dat is " & $blocksDat.len & " bytes, not a whole " &
+      "number of " & $cache.blockSize & "-byte slots")
+  let entries = ?loadPresenceEntries(?ctpMember(data, PresenceMember, geo))
+  let slots = uint64(blocksDat.len div cache.blockSize)
+  var used = newSeq[bool](int(slots))
+  var presence = initTable[uint64, uint64]()
+  for e in entries:
+    if e.slot >= slots:
+      return err("presence.idx names slot " & $e.slot & " for remote block " &
+        $e.remoteBlock & ", but blocks.dat holds " & $slots & " slots")
+    if used[int(e.slot)]:
+      return err("presence.idx names slot " & $e.slot & " twice")
+    used[int(e.slot)] = true
+    presence[e.remoteBlock] = e.slot
+  var freeSlots: seq[uint64]
+  for s in countdown(int(slots) - 1, 0):
+    if not used[s]:
+      freeSlots.add uint64(s)
+  cache.blocksDat = blocksDat
+  cache.presence = presence
+  cache.freeSlots = freeSlots
+  ok()
+
+proc openPartialTraceCache*(path: string, fetcher: BlockFetcher,
+    maxCacheBytes: uint64 = 256 * 1024 * 1024,
+    blockSize: int = 4096): Result[PartialTraceCache, string] =
+  ## A cache bound to the `.ctp` file `path`: the blocks it already holds are
+  ## loaded, and `flush`/`close` write the cache back to it. A file that does
+  ## not exist yet starts the cache empty.
+  let refusal = blockSizeRefusal(uint32(blockSize))
+  if refusal.len > 0:
+    return err("cannot open a .ctp: " & refusal)
+  var cache = initPartialTraceCache(fetcher, maxCacheBytes, blockSize)
+  cache.path = path
+  if fileExists(path):
+    let data = readCtfsFromFile(path)
+    if data.isErr:
+      return err(data.error)
+    let loaded = cache.loadCtp(data.get())
+    if loaded.isErr:
+      return err(path & ": " & loaded.error)
+  ok(cache)
+
+proc flush*(cache: PartialTraceCache): Result[void, string] =
+  ## Write the cache to its `.ctp` file, replacing the file whole: the image
+  ## goes to a temporary file that is then renamed over `path`. Nothing to do
+  ## for an in-memory cache.
+  if cache.path.len == 0:
+    return ok()
+  let image = ?cache.toCtp()
+  let tmp = cache.path & ".tmp"
+  let written = writeFileChecked(tmp, image)
+  if written.isErr:
+    try: removeFile(tmp) except OSError: discard
+    return err("cannot write " & cache.path & ": " & written.error)
+  try:
+    moveFile(tmp, cache.path)
+  except CatchableError:
+    let msg = getCurrentExceptionMsg()
+    try: removeFile(tmp) except OSError: discard
+    return err("cannot replace " & cache.path & ": " & msg)
+  except Exception:
+    return err("cannot replace " & cache.path)
+  ok()
+
+proc close*(cache: var PartialTraceCache): Result[void, string] =
+  ## Write the cache to its `.ctp` file (`flush`).
+  cache.flush()
 
 # --- Name-based classification -----------------------------------------------
 

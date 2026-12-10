@@ -339,6 +339,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_memwrites_builder.nim", binary: "build/test-bin/test_memwrites_builder"),
   TestSpec(source: "tests/test_step_map_builder.nim", binary: "build/test-bin/test_step_map_builder"),
   TestSpec(source: "tests/test_partial_trace_cache.nim", binary: "build/test-bin/test_partial_trace_cache"),
+  TestSpec(source: "tests/test_partial_trace_cache_ctp.nim", binary: "build/test-bin/test_partial_trace_cache_ctp"),
   TestSpec(source: "tests/test_ram_cache.nim", binary: "build/test-bin/test_ram_cache"),
   TestSpec(source: "tests/test_file_access.nim", binary: "build/test-bin/test_file_access"),
   TestSpec(source: "tests/test_split_trace.nim", binary: "build/test-bin/test_split_trace"),
