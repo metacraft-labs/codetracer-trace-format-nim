@@ -130,28 +130,84 @@ proc test_evicted_slot_is_reused_only_after_its_entry_is_gone() =
   doAssert remotes == @[5'u64, 7, 40], "entries: " & $remotes
   echo "PASS: test_evicted_slot_is_reused_only_after_its_entry_is_gone"
 
-proc test_inconsistent_ctp_is_refused() =
-  ## An entry naming a slot past the end of blocks.dat is refused on open
-  ## rather than served.
-  let path = scratchPath("broken.ctp")
+proc writeCtp(path: string, slots: int,
+              entries: openArray[tuple[remote, slot: uint64]]) =
+  ## A `.ctp` written by hand: `slots` slots in blocks.dat and the given
+  ## presence.idx entries, in the order given.
   var c = createCtfs(blockSize = blockSize)
   var blocksDat = c.addFile("blocks.dat").get()
-  doAssert c.writeToFile(blocksDat, remoteBlock(1)).isOk
+  for s in 0 ..< slots:
+    doAssert c.writeToFile(blocksDat, remoteBlock(uint64(s))).isOk
   var presence = c.addFile("presence.idx").get()
-  var entry = newSeq[byte](16)
-  entry[0] = 1
-  entry[8] = 5  # slot 5 of a one-slot blocks.dat
-  doAssert c.writeToFile(presence, entry).isOk
+  var idx = newSeq[byte](entries.len * 16)
+  for i, e in entries:
+    for j in 0 ..< 8:
+      idx[i * 16 + j] = byte((e.remote shr (j * 8)) and 0xFF)
+      idx[i * 16 + 8 + j] = byte((e.slot shr (j * 8)) and 0xFF)
+  if idx.len > 0:
+    doAssert c.writeToFile(presence, idx).isOk
   doAssert writeCtfsToFile(c, path).isOk
+
+proc test_inconsistent_ctp_is_refused() =
+  ## An index that names a slot past the end of blocks.dat, names one slot
+  ## twice, or is not sorted by remote block is refused on open rather than
+  ## served.
   let fetcher: BlockFetcher = proc(b: uint64): Result[seq[byte], string] =
     ok(remoteBlock(b))
-  let r = openPartialTraceCache(path, fetcher, blockSize = blockSize)
+  let path = scratchPath("broken.ctp")
+
+  writeCtp(path, 1, [(1'u64, 5'u64)])  # slot 5 of a one-slot blocks.dat
+  var r = openPartialTraceCache(path, fetcher, blockSize = blockSize)
   doAssert r.isErr, "a presence entry naming an unwritten slot was accepted"
   doAssert "slot 5" in r.error, r.error
+
+  writeCtp(path, 2, [(1'u64, 1'u64), (2'u64, 1'u64)])
+  r = openPartialTraceCache(path, fetcher, blockSize = blockSize)
+  doAssert r.isErr, "two presence entries naming one slot were accepted"
+  doAssert "twice" in r.error, r.error
+
+  writeCtp(path, 2, [(9'u64, 0'u64), (3'u64, 1'u64)])
+  r = openPartialTraceCache(path, fetcher, blockSize = blockSize)
+  doAssert r.isErr, "a presence.idx not sorted by remote block was accepted"
+  doAssert "not sorted" in r.error, r.error
+
+  # The control: the same two slots, indexed consistently, open.
+  writeCtp(path, 2, [(3'u64, 1'u64), (9'u64, 0'u64)])
+  r = openPartialTraceCache(path, fetcher, blockSize = blockSize)
+  doAssert r.isOk, r.error
+  doAssert r.get().slotOf(3).get() == 1 and r.get().slotOf(9).get() == 0
   echo "PASS: test_inconsistent_ctp_is_refused"
+
+proc test_flush_uses_a_temporary_file_of_its_own() =
+  ## `flush` writes through a temporary file no other writer can be using:
+  ## a file at `<path>.tmp` (another writer's, as far as this cache knows)
+  ## is neither truncated nor renamed over the `.ctp`, and the flush leaves
+  ## no temporary file of its own behind.
+  let path = scratchPath("own-tmp.ctp")
+  let foreign = path & ".tmp"
+  let foreignBytes = "another writer's half-written image"
+  writeFile(foreign, foreignBytes)
+  let fetcher: BlockFetcher = proc(b: uint64): Result[seq[byte], string] =
+    ok(remoteBlock(b))
+  var cache = openPartialTraceCache(path, fetcher, blockSize = blockSize).get()
+  doAssert cache.fetchBlock(77).isOk
+  let flushed = cache.flush()
+  doAssert flushed.isOk, flushed.error
+  doAssert fileExists(foreign) and readFile(foreign) == foreignBytes,
+    "flush wrote through another writer's temporary file " & foreign
+  doAssert member(readCtfsFromFile(path).get(), "presence.idx").len == 16
+  var left: seq[string]
+  for kind, f in walkDir(parentDir(path)):
+    let n = extractFilename(f)
+    if n.startsWith("own-tmp.ctp") and f != path and f != foreign:
+      left.add n
+  doAssert left.len == 0, "flush left temporary files behind: " & $left
+  removeFile(foreign)
+  echo "PASS: test_flush_uses_a_temporary_file_of_its_own"
 
 test_fetched_blocks_live_in_blocks_dat_slots()
 test_cache_that_fetched_nothing_has_empty_presence_idx()
 test_evicted_slot_is_reused_only_after_its_entry_is_gone()
 test_inconsistent_ctp_is_refused()
+test_flush_uses_a_temporary_file_of_its_own()
 removeDir(getTempDir() / ("ctp-test-" & $getCurrentProcessId()))
