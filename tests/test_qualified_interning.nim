@@ -104,8 +104,8 @@ proc test_empty_qualifier_is_byte_identical() {.raises: [].} =
 # ---------------------------------------------------------------------------
 
 proc splitOk(payload: string): tuple[qualifier, name: string] {.raises: [].} =
-  let r = splitInterningPayload(payload)
-  doAssert r.isOk, "splitInterningPayload refused " & $payload.len &
+  let r = decodeInterningPayload(payload)
+  doAssert r.isOk, "decodeInterningPayload refused " & $payload.len &
     " byte(s): " & r.error
   r.get()
 
@@ -152,14 +152,30 @@ proc test_split_interning_payload() {.raises: [].} =
   doAssert q7.qualifier == longQual and q7.name == "n"
 
   # Malformed qualified payloads are refused, not guessed at.
-  doAssert splitInterningPayload("\x00").isErr,
+  doAssert decodeInterningPayload("\x00").isErr,
     "a marker with no length must be refused"
-  doAssert splitInterningPayload("\x00\x80").isErr,
+  doAssert decodeInterningPayload("\x00\x80").isErr,
     "a truncated length must be refused"
-  doAssert splitInterningPayload("\x00\x05abc").isErr,
+  doAssert decodeInterningPayload("\x00\x05abc").isErr,
     "a qualifier length past the end must be refused"
 
   echo "PASS: test_split_interning_payload"
+
+# ---------------------------------------------------------------------------
+# test_split_interning_payload_keeps_its_tuple_signature
+# ---------------------------------------------------------------------------
+
+proc test_split_interning_payload_keeps_its_tuple_signature() {.raises: [].} =
+  # Downstream callers destructure the result and compare it with a tuple;
+  # both forms must keep compiling against the old signature.
+  let (q, n) = splitInterningPayload(qualifiedPayload("gdscript", "res://x.gd"))
+  doAssert q == "gdscript" and n == "res://x.gd"
+  doAssert splitInterningPayload("dir/a\x1fb.c") ==
+    (qualifier: "", name: "dir/a\x1fb.c")
+  # A payload decodeInterningPayload refuses comes back whole, as a bare name.
+  doAssert splitInterningPayload("\x00\x05abc") ==
+    (qualifier: "", name: "\x00\x05abc")
+  echo "PASS: test_split_interning_payload_keeps_its_tuple_signature"
 
 # ---------------------------------------------------------------------------
 # test_roundtrip_through_variable_record_table
@@ -307,6 +323,7 @@ proc test_path_containing_0x1f_reads_back_whole() {.raises: [].} =
 test_qualified_ids_are_distinct_by_construction()
 test_empty_qualifier_is_byte_identical()
 test_split_interning_payload()
+test_split_interning_payload_keeps_its_tuple_signature()
 test_roundtrip_through_variable_record_table()
 test_qualified_wrappers_on_trace_interning_tables()
 test_path_containing_0x1f_reads_back_whole()

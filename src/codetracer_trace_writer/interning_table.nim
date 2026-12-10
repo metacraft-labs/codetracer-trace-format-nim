@@ -270,7 +270,7 @@ proc ensureQualifiedPathIdWithLineCount*(ctfs: var Ctfs,
   ##
   ## ``payload`` is the interning payload, so a qualified producer's
   ## ``(qualifier, path)`` round-trips exactly as it does in the bare
-  ## layout (``qualifiedPayload`` / ``splitInterningPayload``); dedup is
+  ## layout (``qualifiedPayload`` / ``decodeInterningPayload``); dedup is
   ## keyed on the same payload for the same reason.
   ##
   ## ``lineCount`` is the number of lines the file has, and it is what
@@ -466,7 +466,7 @@ proc readTypeById*(r: InterningTableReader, id: uint64):
   ## Read a `types.dat` record in its spec shape.
   decodeTypeRecord(?r.table.read(id))
 
-proc splitInterningPayload*(payload: string):
+proc decodeInterningPayload*(payload: string):
     Result[tuple[qualifier, name: string], string] =
   ## Split a stored interning payload back into ``(qualifier, name)``.
   ##
@@ -488,6 +488,16 @@ proc splitInterningPayload*(payload: string):
       " exceeds the " & $(payload.len - pos) & " byte(s) after it")
   let qualEnd = pos + int(qualLen)
   ok((qualifier: payload[pos ..< qualEnd], name: payload[qualEnd .. ^1]))
+
+proc splitInterningPayload*(payload: string):
+    tuple[qualifier, name: string] =
+  ## ``decodeInterningPayload`` with the tuple signature this proc has always
+  ## had, kept so existing callers compile unchanged. A qualified payload that
+  ## ``decodeInterningPayload`` refuses (truncated, or a length past its end)
+  ## is returned whole as a bare name; a caller that must tell the two apart
+  ## uses ``decodeInterningPayload``.
+  let r = decodeInterningPayload(payload)
+  if r.isOk: r.unsafeGet() else: (qualifier: "", name: payload)
 
 proc count*(r: InterningTableReader): uint64 = r.table.count()
 

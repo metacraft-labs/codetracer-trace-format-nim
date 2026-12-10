@@ -453,8 +453,8 @@ proc gate_same_string_different_index() =
     "resolves a user-supplied path")
 
   # --- the subject: equal AFTER qualifier splitting, ids differ ---------
-  let splitA = splitInterningPayload(a.get()).get()
-  let splitB = splitInterningPayload(b.get()).get()
+  let splitA = decodeInterningPayload(a.get()).get()
+  let splitB = decodeInterningPayload(b.get()).get()
   check(splitA.name == splitB.name,
     "the two versions' path strings differ after qualifier splitting: `" &
     splitA.name & "` vs `" & splitB.name & "`")
@@ -472,7 +472,7 @@ proc gate_same_string_different_index() =
     "CONTROL ARM: a genuinely different path (`" & OtherPath &
     "`) compared EQUAL to `" & ProbePath & "`; the comparison does not " &
     "discriminate and every equality above is worthless")
-  check(splitInterningPayload(o.get()).get().name != splitA.name,
+  check(decodeInterningPayload(o.get()).get().name != splitA.name,
     "CONTROL ARM: the different path's split name compared equal too")
 
   # --- the same property at the interning table, under a real qualifier -
@@ -496,9 +496,9 @@ proc gate_same_string_different_index() =
     check(pay1.len > 0 and pay1[0] == InterningQualifiedMarker,
       "the payload is not in the qualified form; this arm is " &
       "not testing what it claims to")
-    let s1 = splitInterningPayload(pay1).get()
+    let s1 = decodeInterningPayload(pay1).get()
     check(s1.qualifier == "gdscript" and s1.name == ProbePath,
-      "splitInterningPayload did not recover (gdscript, " & ProbePath &
+      "decodeInterningPayload did not recover (gdscript, " & ProbePath &
       "); got (" & s1.qualifier & ", " & s1.name & ")")
 
   echo "PASS: gdh1_same_string_different_index"
