@@ -62,6 +62,11 @@ task test, "Run all tests":
   # `writeToFile` does not refuse overwrites the container rather than one
   # stream. -d:release because one fixture is a 512-block two-level file.
   exec "nim c -r -d:release tests/test_write_null_data_block.nim"
+  # The multi-level mapping at its level boundaries: every level up to five,
+  # the refusal past it, and what a streaming reader sees of a mapping block
+  # changed in a later publication. -d:release because one fixture streams a
+  # 16 MB three-level member.
+  exec "nim c -r -d:release tests/test_block_mapping_levels.nim"
   exec "nim c -r tests/test_streaming.nim"
   # The live coordination page (`ctfs-container.md` §6): its seqlock against a
   # hostile byte-splitting writer, and its lifetime (create, attach, close,
