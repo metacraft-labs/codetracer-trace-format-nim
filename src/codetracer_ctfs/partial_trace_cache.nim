@@ -28,18 +28,27 @@ when defined(nimPreviewSlimSystem):
 ## with `openPartialTraceCache` is bound to a `.ctp` file: it loads the file
 ## if it exists, and `flush`/`close` write `blocks.dat` and `presence.idx`
 ## back as a CTFS container (the permanent set is not persisted, see above).
-## The file is replaced whole, through a temporary file renamed over it, so
-## the `.ctp` on disk is always one consistent image of the cache: a crash
-## leaves the previous image, never an index that names a slot the image
-## does not hold.
+## The file-backed mode is a snapshot: the cache is held in memory and the
+## whole `.ctp` is rewritten at each `flush`/`close`. `maxCacheBytes` is
+## advisory; nothing evicts unless the caller calls `evict`.
+##
+## The file is replaced whole, through a temporary file of its own (a fresh,
+## exclusively created name in the `.ctp`'s directory) renamed over it, so
+## the `.ctp` on disk is always one consistent image of the cache: a process
+## crash leaves the previous image, never an index that names a slot the
+## image does not hold. The temporary file is not synced before the rename,
+## so this holds for the death of the process, not the loss of power
+## (`ctfs-container.md` §6, "Durability").
+##
+## A `.ctp` has one writer at a time. Two caches bound to one path still
+## each publish a whole image, never a mix of the two, but the last `flush`
+## wins and the other cache's blocks are not in the file.
 
 import results
-import std/[algorithm, options, os, sets, strutils, tables]
+import std/[algorithm, options, os, sets, strutils, tables, tempfiles]
 import ./types
 import ./container
 import ./checked_io
-
-export options
 
 const
   BlocksMember* = "blocks.dat"
@@ -325,6 +334,12 @@ proc openPartialTraceCache*(path: string, fetcher: BlockFetcher,
   ## A cache bound to the `.ctp` file `path`: the blocks it already holds are
   ## loaded, and `flush`/`close` write the cache back to it. A file that does
   ## not exist yet starts the cache empty.
+  ##
+  ## The `.ctp` records neither the remote's `recording_id` nor a validator
+  ## (an ETag or content hash), so nothing ties the blocks it loads to the
+  ## remote they came from (`ctfs-container.md` §11). Until it does, a cache
+  ## opened here must not back a reader whose remote can differ or change
+  ## between runs: it would serve the old blocks as current.
   let refusal = blockSizeRefusal(uint32(blockSize))
   if refusal.len > 0:
     return err("cannot open a .ctp: " & refusal)
@@ -341,16 +356,29 @@ proc openPartialTraceCache*(path: string, fetcher: BlockFetcher,
 
 proc flush*(cache: PartialTraceCache): Result[void, string] =
   ## Write the cache to its `.ctp` file, replacing the file whole: the image
-  ## goes to a temporary file that is then renamed over `path`. Nothing to do
-  ## for an in-memory cache.
+  ## goes to a temporary file that is then renamed over `path`. The temporary
+  ## file is created exclusively under a fresh name in `path`'s directory, so
+  ## no other writer's temporary file is ever truncated or renamed by this
+  ## one. Nothing to do for an in-memory cache.
   if cache.path.len == 0:
     return ok()
   let image = ?cache.toCtp()
-  let tmp = cache.path & ".tmp"
-  let written = writeFileChecked(tmp, image)
-  if written.isErr:
+  let (dir, name, ext) = splitFile(cache.path)
+  var f: File
+  var tmp: string
+  try:
+    (f, tmp) = createTempFile(name & ext & ".", ".tmp",
+                              if dir.len > 0: dir else: ".")
+  except CatchableError:
+    return err("cannot write " & cache.path & ": " & getCurrentExceptionMsg())
+  let wrote =
+    if image.len > 0: f.writeAllChecked(unsafeAddr image[0], image.len)
+    else: Result[void, string].ok()
+  let closed = f.closeChecked()
+  if wrote.isErr or closed.isErr:
     try: removeFile(tmp) except OSError: discard
-    return err("cannot write " & cache.path & ": " & written.error)
+    return err("cannot write " & cache.path & ": " & tmp & ": " &
+      (if wrote.isErr: wrote.error else: closed.error))
   try:
     moveFile(tmp, cache.path)
   except CatchableError:
@@ -358,6 +386,7 @@ proc flush*(cache: PartialTraceCache): Result[void, string] =
     try: removeFile(tmp) except OSError: discard
     return err("cannot replace " & cache.path & ": " & msg)
   except Exception:
+    try: removeFile(tmp) except OSError: discard
     return err("cannot replace " & cache.path)
   ok()
 
