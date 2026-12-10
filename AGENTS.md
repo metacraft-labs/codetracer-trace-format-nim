@@ -329,7 +329,11 @@ consumer's dev shell and unsets `CODETRACER_TRACE_WRITER_NIM_PREBUILT`, so no
 consumer can link a writer from a store path instead. It also builds `ct-print`
 from this checkout and puts it first (`CT_PRINT`, `PATH`). It fails on a failed
 consumer, on one that ran no test, on an unknown consumer and on a missing
-sibling. Its swap guard refuses a layout whose
+sibling. Its last line is the counter line CI logs are audited for,
+`TEST-COUNTS: executed=N passed=N failed=N skipped=N`, summed over the tests
+the consumers' runners report (its header says how each runner's summary is
+read); the per-consumer verdicts are on the `CONSUMER` and `CONSUMERS:` lines
+before it. Its swap guard refuses a layout whose
 `../codetracer-trace-format-nim` is not this checkout.
 `tests/test_downstream_lane.sh` (`just test-downstream-lane`) holds the
 workflow, the lock, the resolver and the driver to all of this.

@@ -69,13 +69,42 @@
 #   ci/downstream/run-consumers.sh --ct-dir DIR CONSUMER... | all
 #   ci/downstream/run-consumers.sh --list
 #
-# Prints one `CONSUMER <name>: PASS|FAIL ... tests=N` line per consumer and a
-# final `TEST-COUNTS: consumers=N passed=N failed=N tests=N` line. Exits
+# Prints one `CONSUMER <name>: PASS|FAIL ... passed=N failed=N skipped=N` line
+# per consumer, a `CONSUMERS: N ran, N passed, N failed` line, and, as its last
+# line, the counter line CI logs are audited for, over every test the
+# consumers ran:
+#
+#   TEST-COUNTS: executed=N passed=N failed=N skipped=N
+#
+# `executed` is passed + failed; a skipped test is counted in `skipped` only.
+# The line is printed on failure as well as on success. A usage error and a
+# dry run print none, because they ran no check. Exits
 #   0  every named consumer passed and ran at least one test;
-#   1  a consumer failed, or ran zero tests;
+#   1  a consumer failed, or ran zero tests, or ct-print could not be built;
 #   2  usage error: unknown consumer, missing sibling, or a layout in which
 #      <parent>/codetracer-trace-format-nim is not this checkout.
 # Nothing is ever skipped: a consumer that cannot run is an error, by name.
+#
+# HOW TESTS ARE COUNTED
+#   From the summaries each consumer's runners print into its log (tally_*
+#   below): cargo test's `test result:` lines (an ignored test is skipped),
+#   nextest's `Summary` (exec failed and timed out are failed), pytest's
+#   session summary (xpassed is passed, error is failed, xfailed is skipped),
+#   minitest's `N runs, ...` line, codetracer's `NIM-LANE-COUNTS:` lines, and
+#   the native recorder runner's `planned ... total ... pass ...` summary (a
+#   row that is neither pass, fail nor timeout, such as a ledgered expected
+#   failure, is skipped, and so is a pass that printed a SKIP sentinel). Then,
+#   per consumer, so that the line never reads failed=0 for a red lane:
+#     * a consumer that exited non-zero with no failed test in its log (it did
+#       not build, crashed, or stopped before a runner's summary) is one
+#       failed check;
+#     * a consumer that exited 0 but ran no test is one failed check;
+#     * a failed test in the log of a consumer that exited 0 is one its own
+#       ledger excused (codetracer's Nim lanes pass a file whose [FAILED]
+#       cases its known-failure ledger names), so the lane did not hold it:
+#       it is counted as skipped, not failed.
+#   A ct-print that does not build stops the run before any consumer: that
+#   build is the one check executed, and it failed.
 #
 # Environment:
 #   TFN_DOWNSTREAM_LOG_DIR   where the per-consumer logs go
@@ -214,25 +243,84 @@ build_ct_print() {
 }
 
 # Count what a log shows was run, per framework. Each consumer names the
-# patterns its runners print; the sum is its test count.
-count_cargo() { # `test result: ok. N passed; M failed; ...`
-	grep -aoE 'test result: [a-zA-Z]+\. [0-9]+ passed' "$1" | awk '{s += $4} END {print s + 0}'
+# runners whose summaries it prints (tally_consumer); every tally_* prints
+# `<passed> <failed> <skipped>` over those summaries, `0 0 0` when there are
+# none. Terminal colours are dropped first, so a runner told to colour its
+# output through a pipe is still read.
+ESC=$'\033'
+plain() { sed "s/${ESC}\[[0-9;]*[A-Za-z]//g" "$1"; }
+# num(line, word): the N of the first `N <word>` in line; kv(line, key): the N
+# of ` <key>=N`.
+TALLY_AWK='
+function num(l, w) { return match(l, "[0-9]+ " w) ? substr(l, RSTART) + 0 : 0 }
+function kv(l, k) { return match(l, "[ :]" k "=[0-9]+") ? substr(l, RSTART + length(k) + 2) + 0 : 0 }
+'
+tally_cargo() { # libtest, once per test binary: `test result: ok. N passed; N failed; N ignored; ...`
+	plain "$1" | awk "$TALLY_AWK"'
+		/test result: [A-Za-z]+\. [0-9]+ passed/ {
+			sub(/.*test result: /, "")
+			p += num($0, "passed"); f += num($0, "failed"); s += num($0, "ignored")
+		}
+		END { print p + 0, f + 0, s + 0 }'
 }
-count_nextest() { # `Summary [ ... ] N tests run: ...`
-	grep -aoE 'Summary \[[^]]*\] +[0-9]+ tests? run' "$1" | grep -oE '[0-9]+ tests? run' | awk '{s += $1} END {print s + 0}'
+tally_nextest() { # `Summary [ T] N tests run: N passed (...), N failed, N exec failed, N timed out, N skipped`
+	plain "$1" | awk "$TALLY_AWK"'
+		/Summary \[[^]]*\] +[0-9]+(\/[0-9]+)? tests? run: / {
+			sub(/.* tests? run: /, "")
+			p += num($0, "passed"); s += num($0, "skipped")
+			f += num($0, "failed") + num($0, "exec failed") + num($0, "timed out")
+		}
+		END { print p + 0, f + 0, s + 0 }'
 }
-count_pytest() { # `== N passed, ... in Xs ==`
-	grep -aoE '[0-9]+ passed' "$1" | grep -aE '^[0-9]+ passed' | tail -n 1 | awk '{print $1 + 0}'
+tally_pytest() { # the session summary, the last such line: `== N failed, N passed, N skipped, N xfailed, N xpassed, N errors in Ts ==`
+	plain "$1" | awk "$TALLY_AWK"'
+		/^=* *[0-9]+ [a-z]+(, [0-9]+ [a-z]+)* in [0-9.]+s( \([0-9:]+\))? *=*$/ { last = $0 }
+		END {
+			print num(last, "passed") + num(last, "xpassed"), num(last, "failed") + num(last, "errors?"),
+				num(last, "skipped") + num(last, "xfailed")
+		}'
 }
-count_minitest() { # `N runs, M assertions, F failures, E errors, S skips`
-	grep -aoE '^[0-9]+ runs, ' "$1" | awk '{s += $1} END {print s + 0}'
+tally_minitest() { # `N runs, N assertions, N failures, N errors, N skips`, once per run
+	plain "$1" | awk "$TALLY_AWK"'
+		/^[0-9]+ runs, [0-9]+ assertions, [0-9]+ failures, [0-9]+ errors, [0-9]+ skips/ {
+			bad = num($0, "failures") + num($0, "errors"); sk = num($0, "skips"); ok = num($0, "runs") - bad - sk
+			p += (ok > 0 ? ok : 0); f += bad; s += sk
+		}
+		END { print p + 0, f + 0, s + 0 }'
 }
-count_ct_lanes() { # run-nim-test-lane.sh: `NIM-LANE-COUNTS: lane=... case-ok=N ...` per lane
-	grep -a '^NIM-LANE-COUNTS:' "$1" | grep -oE 'case-ok=[0-9]+' | awk -F= '{s += $2} END {print s + 0}'
+# codetracer's run-nim-test-lane.sh, once per call: `NIM-LANE-COUNTS: lane=L
+# files=N files-failed=N case-ok=N case-failed=N case-skipped=N
+# files-platform-skipped=N`. A file that failed may print no [FAILED] case (it
+# crashed, or did not compile), so a call counts at least one failure per
+# failed file; a file skipped for its platform is skipped.
+tally_ct_lanes() {
+	plain "$1" | awk "$TALLY_AWK"'
+		/^NIM-LANE-COUNTS:/ {
+			cf = kv($0, "case-failed"); ff = kv($0, "files-failed")
+			p += kv($0, "case-ok"); f += (cf > ff ? cf : ff)
+			s += kv($0, "case-skipped") + kv($0, "files-platform-skipped")
+		}
+		END { print p + 0, f + 0, s + 0 }'
 }
-count_native() { # run-all-nim-tests.sh summary: `planned N    total N    pass N ...`
-	grep -aE '^planned +[0-9]+ +total +[0-9]+ +pass +[0-9]+' "$1" | awk '{s += $6} END {print s + 0}'
+# The native recorder's scripts/run-all-nim-tests.sh: one row per planned
+# step, summed as `planned N  total N  pass N  fail N  timeout N ...`. A row
+# counted in `total` but in none of pass, fail and timeout (a ledgered
+# expected failure) is skipped, and so is a pass the runner lists under
+# `--- passed, but printed a SKIP sentinel (N of M) ---`.
+tally_native() {
+	plain "$1" | awk "$TALLY_AWK"'
+		/^planned +[0-9]+ +total +[0-9]+ +pass +[0-9]+/ {
+			for (i = 1; i < NF; i++) if ($(i + 1) ~ /^[0-9]+$/) v[$i] += $(i + 1)
+		}
+		/^--- passed, but printed a SKIP sentinel \([0-9]+ of [0-9]+\) ---/ { sentinel += num($0, "of") }
+		END {
+			other = v["total"] - v["pass"] - v["fail"] - v["timeout"]
+			if (other < 0) other = 0
+			if (sentinel > v["pass"]) sentinel = v["pass"]
+			print v["pass"] - sentinel, v["fail"] + v["timeout"], other + sentinel
+		}'
 }
+sum_tallies() { printf '%s\n' "$@" | awk '{p += $1; f += $2; s += $3} END {print p + 0, f + 0, s + 0}'; }
 
 run_consumer() { # $1 = consumer, $2 = log file; returns the consumer's status
 	local c="$1"
@@ -264,44 +352,57 @@ run_consumer() { # $1 = consumer, $2 = log file; returns the consumer's status
 	esac
 }
 
-count_consumer() { # $1 = consumer, $2 = log file
+tally_consumer() { # $1 = consumer, $2 = log file: `<passed> <failed> <skipped>` over its runners
 	case "$1" in
-	codetracer-readers) count_ct_lanes "$2" ;;
-	codetracer-native-recorder) count_native "$2" ;;
-	codetracer-ruby-recorder) echo $(($(count_cargo "$2") + $(count_minitest "$2"))) ;;
-	codetracer-python-recorder) echo $(($(count_nextest "$2") + $(count_pytest "$2"))) ;;
-	codetracer-polkavm-recorder) count_cargo "$2" ;;
+	codetracer-readers) tally_ct_lanes "$2" ;;
+	codetracer-native-recorder) tally_native "$2" ;;
+	codetracer-ruby-recorder) sum_tallies "$(tally_cargo "$2")" "$(tally_minitest "$2")" ;;
+	codetracer-python-recorder) sum_tallies "$(tally_nextest "$2")" "$(tally_pytest "$2")" ;;
+	codetracer-polkavm-recorder) tally_cargo "$2" ;;
 	esac
 }
 
 if ! build_ct_print >"$log_dir/ct-print.log" 2>&1; then
 	cat "$log_dir/ct-print.log"
 	echo "CONSUMER ct-print: FAIL (could not build ct-print from this checkout; see above)"
-	echo "TEST-COUNTS: consumers=${#wanted[@]} passed=0 failed=${#wanted[@]} tests=0"
+	echo "CONSUMERS: none of ${#wanted[@]} ran (ct-print could not be built)"
+	echo "TEST-COUNTS: executed=1 passed=0 failed=1 skipped=0"
 	exit 1
 fi
 
-passed=0 failed=0 total=0 results=()
+consumers_passed=0 consumers_failed=0 passed=0 failed=0 skipped=0 results=()
 for c in "${wanted[@]}"; do
 	log="$log_dir/$c.log"
 	echo "== $c (log: $log)"
 	run_consumer "$c" "$log" 2>&1 | tee "$log"
 	status="${PIPESTATUS[0]}"
-	n="$(count_consumer "$c" "$log")"
-	n="${n:-0}"
-	total=$((total + n))
-	if [ "$status" -eq 0 ] && [ "$n" -gt 0 ]; then
-		passed=$((passed + 1))
-		results+=("CONSUMER $c: PASS tests=$n")
-	elif [ "$status" -eq 0 ]; then
-		failed=$((failed + 1))
-		results+=("CONSUMER $c: FAIL (exit 0, but no test ran) tests=0")
-	else
-		failed=$((failed + 1))
-		results+=("CONSUMER $c: FAIL (exit $status) tests=$n")
+	read -r p f s < <(tally_consumer "$c" "$log")
+	p="${p:-0}" f="${f:-0}" s="${s:-0}" note=""
+	if [ "$status" -eq 0 ] && [ "$f" -gt 0 ]; then
+		note=" ($f failed test$([ "$f" -eq 1 ] || echo s) its own ledger excused, counted as skipped)"
+		s=$((s + f)) f=0
 	fi
+	if [ "$status" -eq 0 ] && [ "$p" -gt 0 ]; then
+		verdict="PASS"
+	elif [ "$status" -eq 0 ]; then
+		verdict="FAIL (exit 0, but no test ran: counted as one failed check)"
+		f=1
+	elif [ "$f" -eq 0 ]; then
+		verdict="FAIL (exit $status, but no failed test in its log: counted as one failed check)"
+		f=1
+	else
+		verdict="FAIL (exit $status)"
+	fi
+	if [ "$verdict" = PASS ]; then
+		consumers_passed=$((consumers_passed + 1))
+	else
+		consumers_failed=$((consumers_failed + 1))
+	fi
+	passed=$((passed + p)) failed=$((failed + f)) skipped=$((skipped + s))
+	results+=("CONSUMER $c: $verdict passed=$p failed=$f skipped=$s$note")
 done
 
 printf '%s\n' "${results[@]}"
-echo "TEST-COUNTS: consumers=${#wanted[@]} passed=$passed failed=$failed tests=$total"
+echo "CONSUMERS: ${#wanted[@]} ran, $consumers_passed passed, $consumers_failed failed"
+echo "TEST-COUNTS: executed=$((passed + failed)) passed=$passed failed=$failed skipped=$skipped"
 [ "$failed" -eq 0 ]

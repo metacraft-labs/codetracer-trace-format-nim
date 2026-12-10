@@ -35,12 +35,13 @@
 #
 # ONE STAND-IN, AND WHY: the last section puts a `nix` script first on PATH
 # so the driver's VERDICT (a failed consumer, one that ran zero tests, one
-# that passed) can be observed without building codetracer and the recorders,
-# which takes hours and the network. The stand-in replaces only the dev-shell
-# entry the driver calls; the driver's own code -- the swap guard, the
-# per-consumer status, the test counting and the exit status -- runs
-# unchanged. Whether the real consumers count and fail correctly is shown by
-# running them (the workflow, and `just test-downstream`).
+# that passed) and the counter line it ends with can be observed without
+# building codetracer and the recorders, which takes hours and the network.
+# The stand-in replaces only the dev-shell entry the driver calls, and prints
+# the summaries each consumer's runners print; the driver's own code -- the
+# swap guard, the per-consumer status, the test counting and the exit status
+# -- runs unchanged. Whether the real consumers count and fail correctly is
+# shown by running them (the workflow, and `just test-downstream`).
 #
 # Run: bash tests/test_downstream_lane.sh   (bash, grep, sed, awk; no network)
 set -uo pipefail
@@ -53,7 +54,7 @@ RESOLVER="$ROOT/ci/downstream/codetracer-revision.sh"
 DRIVER="$ROOT/ci/downstream/run-consumers.sh"
 # The number of assertions this suite makes when every section runs. A
 # section that is deleted or short-circuited changes it, and the suite fails.
-EXPECTED_ASSERTIONS=52
+EXPECTED_ASSERTIONS=58
 
 pass=0 failn=0
 ok() {
@@ -342,43 +343,156 @@ else
 	fail "a consumer whose sibling is missing is refused by name" "$(cat "$tmp/out")"
 fi
 
-echo "== the driver's verdict: a failed consumer, or one that ran no test, fails the lane"
+echo "== the driver's verdict, and the counter line it ends with"
 # A dev-shell stand-in (see the header): `nimble buildCtPrint` succeeds, and
 # every consumer command prints the given output and exits with the given
-# status. ct-print must exist for the driver to go on, so a fixture layout
-# links a COPY of this checkout that has one.
-mkdir -p "$tmp/bin" "$tmp/verdict"
+# status. It runs in the directory the driver enters for the consumer, so one
+# body can answer each consumer with its own runners' summaries. ct-print must
+# exist for the driver to go on, so the fixture layout links a COPY of this
+# checkout that has one.
+#
+# A run that executed a check ends with the counter line CI logs are audited
+# for, `TEST-COUNTS: executed=N passed=N failed=N skipped=N`, where executed is
+# passed + failed and a skipped test is counted in skipped only; a usage error
+# prints none. The audit adds up every counter line in a job's log, and the
+# runs below are provoked, so a provoked failure's line would be counted
+# against the job that runs this suite: no line of theirs reaches this
+# suite's output. `counts` reports a run's counter line in another form, and
+# `shown` prints a run's output with that line rewritten.
+mkdir -p "$tmp/bin"
 mkdir -p "$tmp/self/ci"
 cp -R "$ROOT/ci/downstream" "$tmp/self/ci/"
 : >"$tmp/self/ct-print"
 chmod +x "$tmp/self/ct-print"
-mkdir -p "$tmp/verdict/codetracer" "$tmp/verdict/codetracer-polkavm-recorder" "$tmp/verdict/codetracer-trace-format"
+mklayout "$tmp/verdict"
+mkdir -p "$tmp/verdict/codetracer-native-recorder/tests"
+: >"$tmp/verdict/codetracer-native-recorder/tests/gate-expected-failures.tsv"
 ln -s "$tmp/self" "$tmp/verdict/codetracer-trace-format-nim"
-verdict() { # $1 = shell body of the stand-in for consumer commands
-	printf '#!/bin/sh\ncase "$*" in *buildCtPrint*) exit 0 ;; esac\n%s\n' "$1" >"$tmp/bin/nix"
+stand_in() { # $1 = what `nimble buildCtPrint` does, $2 = shell body for every consumer command
+	printf '#!/bin/sh\ncase "$*" in *buildCtPrint*) %s ;; esac\n%s\n' "$1" "$2" >"$tmp/bin/nix"
 	chmod +x "$tmp/bin/nix"
-	PATH="$tmp/bin:$PATH" TFN_DOWNSTREAM_LOG_DIR="$tmp/vlogs" \
-		bash "$tmp/self/ci/downstream/run-consumers.sh" --ct-dir "$tmp/verdict/codetracer" codetracer-polkavm-recorder >"$tmp/out" 2>&1
 }
-if verdict 'echo "test result: FAILED. 3 passed; 1 failed"; exit 101'; then
-	fail "a consumer that fails fails the lane" "$(cat "$tmp/out")"
-elif grep -q 'CONSUMER codetracer-polkavm-recorder: FAIL (exit 101) tests=3' "$tmp/out"; then
+run_driver() { # $@ = consumers
+	PATH="$tmp/bin:$PATH" TFN_DOWNSTREAM_LOG_DIR="$tmp/vlogs" \
+		bash "$tmp/self/ci/downstream/run-consumers.sh" --ct-dir "$tmp/verdict/codetracer" "$@" >"$tmp/out" 2>&1
+}
+verdict() { # $1 = shell body for every consumer command, $2... = consumers (default: the PolkaVM recorder)
+	stand_in 'exit 0' "$1"
+	shift
+	run_driver "${@:-codetracer-polkavm-recorder}"
+}
+# `<executed> <passed> <failed> <skipped>` when the run's LAST line is a
+# counter line whose executed is passed + failed; `none` otherwise.
+counts() {
+	local last
+	last="$(tail -n 1 "$tmp/out")"
+	if [[ "$last" =~ ^TEST-COUNTS:\ executed=([0-9]+)\ passed=([0-9]+)\ failed=([0-9]+)\ skipped=([0-9]+)$ ]] &&
+		[ "${BASH_REMATCH[1]}" -eq $((BASH_REMATCH[2] + BASH_REMATCH[3])) ]; then
+		echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} ${BASH_REMATCH[4]}"
+	else
+		echo none
+	fi
+}
+shown() { sed 's/TEST-COUNTS:/[provoked run] test counts:/' "$tmp/out"; }
+
+verdict 'echo "test result: FAILED. 3 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s"; exit 101'
+rc=$?
+if [ "$rc" -eq 1 ] && grep -qx 'CONSUMER codetracer-polkavm-recorder: FAIL (exit 101) passed=3 failed=1 skipped=1' "$tmp/out"; then
 	ok "a consumer that fails fails the lane (exit 1, by name)"
 else
-	fail "a consumer that fails fails the lane, by name" "$(cat "$tmp/out")"
+	fail "a consumer that fails fails the lane (exit 1, by name)" "exit $rc" "$(shown)"
 fi
-if verdict 'exit 0'; then
-	fail "a consumer that ran no test fails the lane" "$(cat "$tmp/out")"
-elif grep -q 'CONSUMER codetracer-polkavm-recorder: FAIL (exit 0, but no test ran) tests=0' "$tmp/out"; then
+if [ "$(counts)" = "4 3 1 1" ]; then
+	ok "a failing run ends with its counter line: 4 executed, 3 passed, 1 failed, 1 skipped"
+else
+	fail "a failing run ends with its counter line: 4 executed, 3 passed, 1 failed, 1 skipped" "read: $(counts)" "$(shown)"
+fi
+
+verdict 'exit 0'
+rc=$?
+if [ "$rc" -eq 1 ] && grep -q '^CONSUMER codetracer-polkavm-recorder: FAIL (exit 0, but no test ran' "$tmp/out"; then
 	ok "a consumer that exits 0 but ran no test fails the lane"
 else
-	fail "a consumer that ran no test fails the lane, by name" "$(cat "$tmp/out")"
+	fail "a consumer that exits 0 but ran no test fails the lane, by name" "exit $rc" "$(shown)"
 fi
-if verdict 'echo "test result: ok. 3 passed; 0 failed"; exit 0' &&
-	grep -q 'TEST-COUNTS: consumers=1 passed=1 failed=0 tests=3' "$tmp/out"; then
-	ok "a consumer that ran tests and passed passes, counted"
+if [ "$(counts)" = "1 0 1 0" ]; then
+	ok "a consumer that ran no test is counted as one failed check"
 else
-	fail "a consumer that ran tests and passed passes, counted" "$(cat "$tmp/out")"
+	fail "a consumer that ran no test is counted as one failed check" "read: $(counts)" "$(shown)"
+fi
+
+verdict 'echo "error[E0432]: unresolved import"; exit 101'
+rc=$?
+if [ "$rc" -eq 1 ] && [ "$(counts)" = "1 0 1 0" ] &&
+	grep -q '^CONSUMER codetracer-polkavm-recorder: FAIL (exit 101, but no failed test in its log' "$tmp/out"; then
+	ok "a consumer that failed before any test failed (a build error) is counted as one failed check"
+else
+	fail "a consumer that failed before any test failed is counted as one failed check" "exit $rc; read: $(counts)" "$(shown)"
+fi
+
+verdict 'echo "test result: ok. 3 passed; 0 failed"; exit 0'
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(counts)" = "3 3 0 0" ]; then
+	ok "a consumer that ran tests and passed passes, counted: 3 executed, 3 passed, 0 failed, 0 skipped"
+else
+	fail "a consumer that ran tests and passed passes, counted" "exit $rc; read: $(counts)" "$(shown)"
+fi
+
+stand_in 'echo "Error: cannot open file: codetracer_ct_print.nim"; exit 1' 'echo "test result: ok. 3 passed; 0 failed; 0 ignored"; exit 0'
+run_driver codetracer-polkavm-recorder
+rc=$?
+if [ "$rc" -eq 1 ] && [ "$(counts)" = "1 0 1 0" ] && grep -q '^CONSUMER ct-print: FAIL' "$tmp/out" &&
+	! grep -q '^CONSUMER codetracer-polkavm-recorder:' "$tmp/out"; then
+	ok "a ct-print that does not build is one failed check, and no consumer runs or is counted"
+else
+	fail "a ct-print that does not build is one failed check, and no consumer runs" "exit $rc; read: $(counts)" "$(shown)"
+fi
+
+verdict 'echo "test result: ok. 3 passed; 0 failed; 0 ignored"; exit 0' codetracer-nonexistent-recorder
+rc=$?
+if [ "$rc" -eq 2 ] && ! grep -q 'TEST-COUNTS' "$tmp/out"; then
+	ok "a usage error exits 2 and prints no counter line"
+else
+	fail "a usage error exits 2 and prints no counter line" "exit $rc" "$(shown)"
+fi
+
+# Every consumer at once, each answering with the summaries its own runners
+# print, so each runner's reading is held: codetracer's Nim lanes (a compile
+# pass, then a run with a [FAILED] case its known-failure ledger excused, so
+# the lane exited 0), the native recorder's runner (a ledgered expected
+# failure, and a pass that printed a SKIP sentinel), cargo test and minitest
+# (Ruby), nextest and pytest (Python), cargo test (PolkaVM).
+verdict '
+case "$PWD" in
+*/codetracer)
+	echo "NIM-LANE-COUNTS: lane=ct-trace-units files=40 files-failed=0 case-ok=0 case-failed=0 case-skipped=0 files-platform-skipped=1"
+	echo "NIM-LANE-COUNTS: lane=ct-trace-units files=1 files-failed=0 case-ok=5 case-failed=1 case-skipped=1 files-platform-skipped=0" ;;
+*/codetracer-native-recorder)
+	echo "--- passed, but printed a SKIP sentinel (1 of 4) ---"
+	echo "planned 4     total 4     pass 3     fail 0     timeout 0     expected-fail 1     unexpected 0" ;;
+*/codetracer-ruby-recorder)
+	echo "test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+	echo "6 runs, 12 assertions, 0 failures, 0 errors, 1 skips" ;;
+*/codetracer-python-recorder)
+	echo "     Summary [   0.123s] 7 tests run: 7 passed (1 flaky), 2 skipped"
+	echo "======= 3 passed, 1 skipped, 1 xfailed, 2 warnings in 0.50s =======" ;;
+*/codetracer-polkavm-recorder)
+	echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+	echo "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s" ;;
+esac
+exit 0' all
+rc=$?
+want_lines="CONSUMER codetracer-readers: PASS passed=5 failed=0 skipped=3 (1 failed test its own ledger excused, counted as skipped)
+CONSUMER codetracer-native-recorder: PASS passed=2 failed=0 skipped=2
+CONSUMER codetracer-ruby-recorder: PASS passed=9 failed=0 skipped=2
+CONSUMER codetracer-python-recorder: PASS passed=10 failed=0 skipped=4
+CONSUMER codetracer-polkavm-recorder: PASS passed=5 failed=0 skipped=1
+CONSUMERS: 5 ran, 5 passed, 0 failed"
+missing_lines="$(grep -vxF -f "$tmp/out" <<<"$want_lines")"
+if [ "$rc" -eq 0 ] && [ "$(counts)" = "31 31 0 12" ] && [ -z "$missing_lines" ]; then
+	ok "every runner's summary is counted, per consumer and summed: 31 executed, 31 passed, 0 failed, 12 skipped"
+else
+	fail "every runner's summary is counted, per consumer and summed" "exit $rc; read: $(counts)" "missing: $missing_lines" "$(shown)"
 fi
 
 echo
