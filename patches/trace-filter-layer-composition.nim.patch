@@ -1,0 +1,206 @@
+From 1523689c80b4618f46a1a225aff302992bd8ca9e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 14:40:35 +0000
+Subject: [PATCH] fix(vm_trace): compose trace-filter layers with the library's
+ composeFilters
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+loadComposedClassifier compiled each filter source (auto-discovered file,
+CODETRACER_TRACE_FILTER, --trace-filter) on its own and merged it by
+hand, assigning that layer's defaultExec over the composed one after
+every layer. A layer whose files state no default_exec carried the
+library's initial `trace`, so a filter with rules only on the command
+line turned an environment filter's `skip` default back into
+trace-everything: every file no rule names was recorded, third-party
+packages included. The same two files composed differently depending on
+whether they arrived through one source or through two.
+
+codetracer-trace-format-nim now composes a chain the way
+codetracer-trace-format-spec's Materialized-Trace-Filters.md § 4
+"Evaluation order" specifies (a later filter replaces only the defaults
+it states; an omitted key or "inherit" keeps the composed value), and
+its composeFilters folds more files onto an existing classifier under
+those rules. Each layer is now composed onto the classifier of the
+layers before it, so the four layers compose as one chain.
+
+The library also refuses a chain whose first filter does not state both
+default_exec and default_value_action. The builtin default opens every
+chain, so it now states default_value_action = "allow", which is what
+the tracer has always done with values.
+
+tests/compiler/tvm_trace_filter_layers.nim: an environment filter with
+default_exec = "skip" followed by a command-line filter with rules only
+keeps `skip`; it used to come out `trace`.
+
+Requires the codetracer-trace-format-nim change that adds
+composeFilters.
+---
+ compiler/vm_trace.nim                      | 44 ++++++----------
+ tests/compiler/tvm_trace_filter_layers.nim | 61 ++++++++++++++++++++++
+ 2 files changed, 76 insertions(+), 29 deletions(-)
+ create mode 100644 tests/compiler/tvm_trace_filter_layers.nim
+
+diff --git a/compiler/vm_trace.nim b/compiler/vm_trace.nim
+index dca34dcd0..8b84ce2de 100644
+--- a/compiler/vm_trace.nim
++++ b/compiler/vm_trace.nim
+@@ -95,6 +95,7 @@ description = "Default Nim VM tracer filter - skip stdlib"
+ 
+ [scope]
+ default_exec = "trace"
++default_value_action = "allow"
+ 
+ [[scope.rules]]
+ selector = "file:glob:**/lib/system.nim"
+@@ -1435,8 +1436,13 @@ proc loadComposedClassifier*(
+   ##                            `--no-auto-filter` was passed)
+   ##   3. env var               (`CODETRACER_TRACE_FILTER`, `::`-separated)
+   ##   4. CLI flags             (`--trace-filter:<path>`, repeatable)
+-  ## Later sources override earlier ones rule-by-rule per the library's
+-  ## last-match-wins semantics.
++  ## Each layer's files are composed onto the classifier of the layers
++  ## before it with the library's `composeFilters`, so the four layers
++  ## compose as one chain (`Materialized-Trace-Filters.md` § 4 "Evaluation
++  ## order"): later rules override earlier ones, and a layer replaces only
++  ## the defaults it states. A layer whose files state no `default_exec`
++  ## (rules only, say) keeps the one composed so far instead of resetting
++  ## it to `trace`.
+   ##
+   ## TF-M5-Prep-2 (Blocker 2): the returned `ComposedClassifier` now
+   ## also carries a `provenance: seq[FilterProvenance]` recording each
+@@ -1462,18 +1468,12 @@ proc loadComposedClassifier*(
+   if config != nil and not config.noAutoFilter:
+     let autoPath = findAutoFilter(scriptPath)
+     if autoPath.len > 0:
+-      let r = compileFilters(@[autoPath])
++      let r = composeFilters(classifier, @[autoPath])
+       if r.isErr:
+         return err(r.error)
+-      let extra = r.get()
+-      for rule in extra.rules:
+-        classifier.rules.add(rule)
+-      classifier.sources.add(autoPath)
+-      for w in extra.warnings:
+-        classifier.warnings.add(w)
+-      classifier.defaultExec = extra.defaultExec
++      classifier = r.get()
+       # Provenance: hash the on-disk bytes. A read failure here would
+-      # already have failed compileFilters above, so the readFile is
++      # already have failed composeFilters above, so the readFile is
+       # best-effort — if it raises now, fall back to an empty digest
+       # rather than abort the whole tracer.
+       var content = ""
+@@ -1486,17 +1486,10 @@ proc loadComposedClassifier*(
+   # Layer 3: env var.
+   let envPaths = parseEnvFilterPaths(getEnv("CODETRACER_TRACE_FILTER"))
+   if envPaths.len > 0:
+-    let r = compileFilters(envPaths)
++    let r = composeFilters(classifier, envPaths)
+     if r.isErr:
+       return err(r.error)
+-    let extra = r.get()
+-    for rule in extra.rules:
+-      classifier.rules.add(rule)
+-    for s in extra.sources:
+-      classifier.sources.add(s)
+-    for w in extra.warnings:
+-      classifier.warnings.add(w)
+-    classifier.defaultExec = extra.defaultExec
++    classifier = r.get()
+     for p in envPaths:
+       var content = ""
+       try:
+@@ -1507,17 +1500,10 @@ proc loadComposedClassifier*(
+ 
+   # Layer 4: CLI flag(s).
+   if config != nil and config.traceFilterPaths.len > 0:
+-    let r = compileFilters(config.traceFilterPaths)
++    let r = composeFilters(classifier, config.traceFilterPaths)
+     if r.isErr:
+       return err(r.error)
+-    let extra = r.get()
+-    for rule in extra.rules:
+-      classifier.rules.add(rule)
+-    for s in extra.sources:
+-      classifier.sources.add(s)
+-    for w in extra.warnings:
+-      classifier.warnings.add(w)
+-    classifier.defaultExec = extra.defaultExec
++    classifier = r.get()
+     for p in config.traceFilterPaths:
+       var content = ""
+       try:
+diff --git a/tests/compiler/tvm_trace_filter_layers.nim b/tests/compiler/tvm_trace_filter_layers.nim
+new file mode 100644
+index 000000000..984f16da5
+--- /dev/null
++++ b/tests/compiler/tvm_trace_filter_layers.nim
+@@ -0,0 +1,61 @@
++discard """
++  targets: "c"
++  cmd: "nim $target -d:nimKochBootstrap $options $file"
++"""
++# `loadComposedClassifier` composes the VM tracer's filter layers (builtin
++# default, auto-discovered file, CODETRACER_TRACE_FILTER, --trace-filter)
++# as one chain, per codetracer-trace-format-spec's
++# Materialized-Trace-Filters.md § 4 "Evaluation order": a later filter
++# replaces only the defaults it states. An environment filter that skips by
++# default, followed by a command-line filter with rules only, therefore
++# keeps `skip`. The tracer used to copy each layer's `defaultExec` over the
++# composed one, and a layer that states none carried `trace`.
++import std/[os, assertions]
++import compiler/[options, vm_trace]
++import codetracer_trace_writer/path_filter
++
++let dir = getTempDir() / "tvm_trace_filter_layers"
++removeDir(dir)
++createDir(dir)
++
++let envFilter = dir / "only-app.toml"
++writeFile(envFilter, """
++[scope]
++default_exec = "skip"
++
++[[scope.rules]]
++selector = "file:glob:**/app/**"
++exec = "trace"
++""")
++
++let cliFilter = dir / "extra.toml"
++writeFile(cliFilter, """
++[[scope.rules]]
++selector = "file:glob:**/app/generated/**"
++exec = "skip"
++""")
++
++putEnv("CODETRACER_TRACE_FILTER", envFilter)
++let config = newConfigRef()
++config.noAutoFilter = true
++config.traceFilterPaths = @[cliFilter]
++
++let composed = loadComposedClassifier(config, dir / "app" / "main.nims")
++doAssert composed.isOk, composed.error
++let c = composed.get.classifier
++doAssert c.sources == @["<inline:builtin-default>", envFilter, cliFilter],
++  $c.sources
++doAssert composed.get.provenance.len == 3
++
++doAssert c.defaultExec == eaSkip,
++  "a rules-only layer must keep the env filter's skip default, got " &
++  $c.defaultExec
++doAssert classify(c, "/work/thirdparty/lib.nim").exec == eaSkip
++doAssert classify(c, "/work/app/main.nim").exec == eaTrace
++doAssert classify(c, "/work/app/generated/stub.nim").exec == eaSkip
++# The builtin default still skips the stdlib.
++doAssert classify(c, "/nim/lib/system/io.nim").exec == eaSkip
++
++delEnv("CODETRACER_TRACE_FILTER")
++removeDir(dir)
++echo "PASS: tvm_trace_filter_layers"
+
+base-commit: 5f23c1d04b4e90c334b83ef20e8e5e05a77b0bd5
+-- 
+2.43.0
+
