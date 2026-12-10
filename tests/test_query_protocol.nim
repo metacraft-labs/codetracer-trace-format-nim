@@ -138,34 +138,68 @@ proc test_query_events_roundtrip() {.raises: [].} =
   echo "PASS: test_query_events_roundtrip"
 
 # ---------------------------------------------------------------------------
-# test_authenticate_roundtrip
+# test_authenticate_layout
 # ---------------------------------------------------------------------------
 
-proc test_authenticate_roundtrip() {.raises: [].} =
-  ## Authenticate carries version, compression and token, in that order.
+proc test_authenticate_layout() {.raises: [].} =
+  ## Authenticate: version varint, compression varint (bit set), token bytes;
+  ## from version 2, recording bytes.
+  let v1 = @[0x08'u8, 0x01, 0x01, 0x02, 0x74, 0x6B]
   var req = Request(kind: rkAuthenticate)
-  req.authenticate = AuthenticateRequest(version: 300, compression: cfZstd,
-    token: @[0x01'u8, 0x02, 0x03, 0xFF])
+  req.authenticate = AuthenticateRequest(version: 1,
+    compression: CompressionZstdBit, token: @[0x74'u8, 0x6B])
+  doAssert encodeRequest(req) == v1, "v1 encode: " & $encodeRequest(req)
+  let d1 = decodeRequest(v1)
+  doAssert d1.isOk, d1.error
+  let a1 = d1.get().authenticate
+  assertEq(d1.get().kind, rkAuthenticate, "kind")
+  assertEq(a1.version, 1'u64, "version")
+  assertEq(a1.compression, CompressionZstdBit, "compression")
+  doAssert a1.token == @[0x74'u8, 0x6B], "token"
+  assertEq(a1.recording.len, 0, "no recording before version 2")
 
-  let encoded = encodeRequest(req)
-  # type, varint(300) = AC 02, compression, token length, token
-  doAssert encoded == @[0x08'u8, 0xAC, 0x02, 0x01, 0x04, 0x01, 0x02, 0x03,
-    0xFF], "Authenticate wire layout: " & $encoded
-  let decoded = decodeRequest(encoded)
-  doAssert decoded.isOk, "decode failed: " & decoded.error
-  let r = decoded.get()
-  assertEq(r.kind, rkAuthenticate, "kind")
-  assertEq(r.authenticate.version, 300'u64, "version")
-  assertEq(r.authenticate.compression, cfZstd, "compression")
-  doAssert r.authenticate.token == @[0x01'u8, 0x02, 0x03, 0xFF],
-    "token mismatch"
+  # Version 300 is a two-byte varint; no compression offered.
+  let v300 = @[0x08'u8, 0xAC, 0x02, 0x00, 0x00, 0x02, 0x72, 0x31]
+  req.authenticate = AuthenticateRequest(version: 300, compression: 0,
+    token: @[], recording: @[0x72'u8, 0x31])
+  doAssert encodeRequest(req) == v300, "v300 encode: " & $encodeRequest(req)
+  let d300 = decodeRequest(v300)
+  doAssert d300.isOk, d300.error
+  assertEq(d300.get().authenticate.version, 300'u64, "version 300")
+  assertEq(d300.get().authenticate.compression, 0'u64, "no compression")
+  doAssert d300.get().authenticate.recording == @[0x72'u8, 0x31],
+    "recording from version 2"
 
-  # An unknown compression value is refused, not read as some other flag.
-  var bad = encoded
-  bad[3] = 0x02
-  doAssert decodeRequest(bad).isErr, "compression 0x02 must be refused"
+  # Version 2 without its recording field is truncated.
+  doAssert decodeRequest(@[0x08'u8, 0x02, 0x01, 0x00]).isErr,
+    "version 2 Authenticate without recording must be refused"
 
-  echo "PASS: test_authenticate_roundtrip"
+  echo "PASS: test_authenticate_layout"
+
+# ---------------------------------------------------------------------------
+# test_authenticate_unknown_compression_bits
+# ---------------------------------------------------------------------------
+
+proc test_authenticate_unknown_compression_bits() {.raises: [].} =
+  ## Bits the server does not know are offers it cannot take: they decode,
+  ## and negotiation ignores them.
+  let unknownOnly = @[0x08'u8, 0x01, 0x06, 0x00]
+  let d = decodeRequest(unknownOnly)
+  doAssert d.isOk, d.error
+  assertEq(d.get().authenticate.compression, 6'u64, "bits kept as sent")
+  let n = negotiateSession(d.get().authenticate)
+  doAssert n.isOk
+  assertEq(n.get().compression, cfNone, "unknown bits alone select none")
+
+  let withZstd = @[0x08'u8, 0x01, 0x81, 0x01, 0x00]  # bits 0 and 7
+  let dz = decodeRequest(withZstd)
+  doAssert dz.isOk, dz.error
+  assertEq(dz.get().authenticate.compression, 0x81'u64, "varint bit set")
+  let nz = negotiateSession(dz.get().authenticate)
+  doAssert nz.isOk
+  assertEq(nz.get().compression, cfZstd, "zstd bit beside unknown bits")
+
+  echo "PASS: test_authenticate_unknown_compression_bits"
 
 # ---------------------------------------------------------------------------
 # test_ping_roundtrip
@@ -214,42 +248,47 @@ proc test_error_response() {.raises: [].} =
   echo "PASS: test_error_response"
 
 # ---------------------------------------------------------------------------
-# test_auth_response
+# test_auth_result_layout
 # ---------------------------------------------------------------------------
 
-proc test_auth_response() {.raises: [].} =
-  ## AuthResult carries status, message, version and compression.
-  let encoded = encodeAuthResult(status = 1, message = "authenticated",
-    version = 2, compression = cfZstd)
-
-  let rtRes = responseTypeByte(encoded)
-  doAssert rtRes.isOk
-  assertEq(rtRes.get(), rsAuthResult, "response type")
-
+proc test_auth_result_layout() {.raises: [].} =
+  ## AuthResult: status varint, message bytes, version varint,
+  ## compression varint (0 none, 1 Zstd).
+  let okBytes = @[0x88'u8, 0x00, 0x02, 0x6F, 0x6B, 0x01, 0x01]
+  let enc = encodeAuthResult(status = AuthStatusOk, message = "ok",
+    version = 1, compression = cfZstd)
+  doAssert enc == okBytes, "encode: " & $enc
+  let rt = responseTypeByte(okBytes)
+  doAssert rt.isOk
+  assertEq(rt.get(), rsAuthResult, "response type")
   var pos = 1
-  let authRes = decodeAuthResponse(encoded, pos)
-  doAssert authRes.isOk, "decodeAuthResponse failed: " & authRes.error
-  let a = authRes.get()
-  assertEq(a.status, 1'u64, "status")
-  doAssert a.message == "authenticated", "message mismatch: " & a.message
-  assertEq(a.version, 2'u64, "version")
-  assertEq(a.compression, cfZstd, "compression")
-  assertEq(pos, encoded.len, "whole AuthResult consumed")
+  let d = decodeAuthResponse(okBytes, pos)
+  doAssert d.isOk, d.error
+  assertEq(d.get().status, 0'u64, "status 0 is success")
+  doAssert d.get().message == "ok"
+  assertEq(d.get().version, 1'u64, "version")
+  assertEq(d.get().compression, cfZstd, "compression")
+  assertEq(pos, okBytes.len, "whole AuthResult consumed")
 
-  let plain = encodeAuthResult(status = 0, message = "", version = 1,
-    compression = cfNone)
+  # An unknown compression value is refused.
   pos = 1
-  let p = decodeAuthResponse(plain, pos)
-  doAssert p.isOk, "decodeAuthResponse failed: " & p.error
-  assertEq(p.get().version, 1'u64, "version")
-  assertEq(p.get().compression, cfNone, "compression")
-
-  # A truncated AuthResult (no compression byte) is refused.
+  doAssert decodeAuthResponse(@[0x88'u8, 0x00, 0x00, 0x01, 0x02], pos).isErr,
+    "AuthResult compression 2 must be refused"
+  # On a nonzero status, compression is 0.
   pos = 1
-  doAssert decodeAuthResponse(encoded[0 ..< encoded.len - 1], pos).isErr,
+  doAssert decodeAuthResponse(@[0x88'u8, 0x04, 0x00, 0x01, 0x01], pos).isErr,
+    "an error AuthResult that selects Zstd must be refused"
+  # Truncated: no compression.
+  pos = 1
+  doAssert decodeAuthResponse(okBytes[0 ..< okBytes.len - 1], pos).isErr,
     "AuthResult without compression must be refused"
 
-  echo "PASS: test_auth_response"
+  # The client refuses a compression it did not offer.
+  doAssert checkAuthResult(offered = 0, d.get()).isErr,
+    "Zstd selected but not offered"
+  doAssert checkAuthResult(offered = CompressionZstdBit, d.get()).isOk
+
+  echo "PASS: test_auth_result_layout"
 
 # ---------------------------------------------------------------------------
 # test_pong_response
@@ -399,23 +438,26 @@ proc test_framed_request_roundtrip() {.raises: [].} =
 # ---------------------------------------------------------------------------
 
 proc test_version_zero_gets_status_4() {.raises: [].} =
-  ## A client that sends version 0 is answered with status 4 and the
-  ## server's version; the session is not opened.
+  ## A client version of 0 is answered with status 4, the server's highest
+  ## version and compression 0.
   let res = negotiateSession(AuthenticateRequest(version: 0,
-    compression: cfZstd, token: @[0x01'u8]))
+    compression: CompressionZstdBit, token: @[0x01'u8]))
   doAssert res.isErr, "version 0 must not negotiate a session"
   let reply = res.error
-  assertEq(reply.status, AuthStatusUnsupportedVersion, "status")
   assertEq(AuthStatusUnsupportedVersion, 4'u64, "status 4")
+  assertEq(reply.status, 4'u64, "status")
   assertEq(reply.version, QueryProtocolVersion, "server version")
-  assertEq(reply.compression, cfNone, "no compression selected")
+  assertEq(reply.compression, cfNone, "compression 0")
 
   let encoded = encodeAuthResponse(reply)
+  var expected = @[0x88'u8, 0x04, byte(reply.message.len)]
+  for c in reply.message: expected.add(byte(c))
+  expected.add([byte(QueryProtocolVersion), 0x00])
+  doAssert encoded == expected, "status 4 AuthResult: " & $encoded
   var pos = 1
   let decoded = decodeAuthResponse(encoded, pos)
-  doAssert decoded.isOk, "decodeAuthResponse failed: " & decoded.error
+  doAssert decoded.isOk, decoded.error
   assertEq(decoded.get().status, 4'u64, "status on the wire")
-  assertEq(decoded.get().version, QueryProtocolVersion, "version on the wire")
 
   echo "PASS: test_version_zero_gets_status_4"
 
@@ -425,24 +467,25 @@ proc test_version_zero_gets_status_4() {.raises: [].} =
 
 proc test_negotiation_selects_version_and_compression() {.raises: [].} =
   let z = negotiateSession(AuthenticateRequest(version: QueryProtocolVersion,
-    compression: cfZstd))
+    compression: CompressionZstdBit))
   doAssert z.isOk, "current client must negotiate"
   assertEq(z.get().version, QueryProtocolVersion, "version")
   assertEq(z.get().compression, cfZstd, "zstd selected")
 
   let n = negotiateSession(AuthenticateRequest(version: QueryProtocolVersion,
-    compression: cfNone))
+    compression: 0))
   doAssert n.isOk
-  assertEq(n.get().compression, cfNone, "none requested, none selected")
+  assertEq(n.get().compression, cfNone, "nothing offered, none selected")
 
   let noZstd = negotiateSession(AuthenticateRequest(
-    version: QueryProtocolVersion, compression: cfZstd), zstdAvailable = false)
+    version: QueryProtocolVersion, compression: CompressionZstdBit),
+    zstdAvailable = false)
   doAssert noZstd.isOk
   assertEq(noZstd.get().compression, cfNone,
     "a server without zstd selects none")
 
   let newer = negotiateSession(AuthenticateRequest(
-    version: QueryProtocolVersion + 5, compression: cfNone))
+    version: QueryProtocolVersion + 5, compression: 0))
   doAssert newer.isOk
   assertEq(newer.get().version, QueryProtocolVersion,
     "a newer client gets the server's version")
@@ -450,102 +493,199 @@ proc test_negotiation_selects_version_and_compression() {.raises: [].} =
   echo "PASS: test_negotiation_selects_version_and_compression"
 
 # ---------------------------------------------------------------------------
-# test_zstd_wraps_responses_after_auth
+# test_compression_wrapping_layout
 # ---------------------------------------------------------------------------
 
-proc test_zstd_wraps_responses_after_auth() {.raises: [].} =
+proc test_compression_wrapping_layout() {.raises: [].} =
+  ## Under a Zstd session every response is [flag: 1 byte][payload];
+  ## 0x00 raw, 0x01 Zstd. Under no compression there is no flag byte.
+  let pong = @[0x89'u8, 0x2A]
+  doAssert encodePong(42) == pong
+
+  # Session without compression: no flag byte.
+  let none = wrapResponse(pong, cfNone)
+  doAssert none.isOk, none.error
+  doAssert none.get() == pong, "no flag byte without compression"
+  let noneBack = unwrapResponse(pong, cfNone)
+  doAssert noneBack.isOk and noneBack.get() == pong
+
+  # Flag 0x00: uncompressed, chosen per response.
+  let raw = @[0x00'u8, 0x89, 0x2A]
+  let w0 = wrapResponse(pong, cfZstd, compress = false)
+  doAssert w0.isOk, w0.error
+  doAssert w0.get() == raw, "flag 0x00 encode: " & $w0.get()
+  let u0 = unwrapResponse(raw, cfZstd)
+  doAssert u0.isOk, u0.error
+  doAssert u0.get() == pong, "flag 0x00 decode"
+
+  # Flag 0x01: a Zstd frame. Built by hand: magic, frame header descriptor
+  # 0x20 (single segment, 1-byte content size), content size 2, one last raw
+  # block of 2 bytes (header 1 | 0 shl 1 | 2 shl 3 = 0x11), the bytes.
+  let zst = @[0x01'u8, 0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x02, 0x11, 0x00, 0x00,
+    0x89, 0x2A]
+  let w1 = wrapResponse(pong, cfZstd)
+  doAssert w1.isOk, w1.error
+  doAssert w1.get() == zst, "flag 0x01 encode: " & $w1.get()
+  let u1 = unwrapResponse(zst, cfZstd)
+  doAssert u1.isOk, u1.error
+  doAssert u1.get() == pong, "flag 0x01 decode"
+
+  # A frame that does not record its content size (as a streaming
+  # compressor writes it): descriptor 0x00, window descriptor 0x00.
+  let streamed = @[0x01'u8, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x11, 0x00,
+    0x00, 0x89, 0x2A]
+  let us = unwrapResponse(streamed, cfZstd)
+  doAssert us.isOk, us.error
+  doAssert us.get() == pong, "frame without content size"
+
+  # A larger response round-trips through Zstd.
   let meta = MetadataResponse(program: "prog", workdir: "/w",
-    args: @["a", "b"], paths: @["/w/x.py"], totalSteps: 10,
-    execRecords: 12, recorderId: "r")
+    args: @["a", "a", "a", "a", "a", "a"], paths: @["/w/x.py"],
+    totalSteps: 10, execRecords: 12, recorderId: "r")
   let payload = encodeMetadataResult(meta)
+  let wm = wrapResponse(payload, cfZstd)
+  doAssert wm.isOk, wm.error
+  assertEq(wm.get()[0], 0x01'u8, "flag")
+  let um = unwrapResponse(wm.get(), cfZstd)
+  doAssert um.isOk and um.get() == payload, "metadata through Zstd"
 
-  let plain = wrapResponse(payload, cfNone)
-  doAssert plain.isOk, plain.error
-  doAssert plain.get() == payload, "cfNone leaves the response as is"
+  echo "PASS: test_compression_wrapping_layout"
 
-  let wrapped = wrapResponse(payload, cfZstd)
-  doAssert wrapped.isOk, wrapped.error
-  let w = wrapped.get()
-  # A Zstd frame starts with the magic 28 B5 2F FD.
-  doAssert w.len >= 4 and w[0] == 0x28 and w[1] == 0xB5 and w[2] == 0x2F and
-    w[3] == 0xFD, "a cfZstd response is a Zstd frame"
-  doAssert w != payload
+# ---------------------------------------------------------------------------
+# test_compression_wrapping_refusals
+# ---------------------------------------------------------------------------
 
-  let unwrapped = unwrapResponse(w, cfZstd)
-  doAssert unwrapped.isOk, unwrapped.error
-  doAssert unwrapped.get() == payload, "unwrap restores the response"
-  let rt = responseTypeByte(unwrapped.get())
-  doAssert rt.isOk
-  assertEq(rt.get(), rsMetadataResult, "response type after unwrap")
-
-  doAssert unwrapResponse(w[0 ..< w.len - 1], cfZstd).isErr,
+proc test_compression_wrapping_refusals() {.raises: [].} =
+  let zst = @[0x01'u8, 0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x02, 0x11, 0x00, 0x00,
+    0x89, 0x2A]
+  doAssert unwrapResponse(@[0x02'u8, 0x89, 0x2A], cfZstd).isErr,
+    "unknown flag 0x02 is refused"
+  doAssert unwrapResponse(@[0xFF'u8, 0x89, 0x2A], cfZstd).isErr,
+    "unknown flag 0xFF is refused"
+  doAssert unwrapResponse(newSeq[byte](), cfZstd).isErr,
+    "a response with no flag byte is refused"
+  doAssert unwrapResponse(zst[0 ..< zst.len - 1], cfZstd).isErr,
     "a truncated Zstd frame is refused"
-  doAssert unwrapResponse(w & @[0x00'u8], cfZstd).isErr,
-    "bytes after the Zstd frame are refused"
-  doAssert unwrapResponse(payload, cfZstd).isErr,
-    "an unwrapped response is refused once Zstd is selected"
-  doAssert unwrapResponse(w, cfZstd, maxBytes = payload.len - 1).isErr,
-    "a frame larger than the limit is refused"
+  doAssert unwrapResponse(@[0x01'u8, 0x89, 0x2A], cfZstd).isErr,
+    "flag 0x01 over bytes that are not Zstd is refused"
+  doAssert unwrapResponse(zst, cfZstd, maxBytes = 1).isErr,
+    "a response larger than the limit is refused"
 
-  echo "PASS: test_zstd_wraps_responses_after_auth"
+  echo "PASS: test_compression_wrapping_refusals"
 
 # ---------------------------------------------------------------------------
-# test_metadata_result_roundtrip
+# test_metadata_result_layout
 # ---------------------------------------------------------------------------
 
-proc test_metadata_result_roundtrip() {.raises: [].} =
-  ## MetadataResult carries exec_records beside total_steps.
-  let meta = MetadataResponse(program: "/usr/bin/python3",
-    workdir: "/home/u", args: @["main.py", "--x"],
-    paths: @["/home/u/main.py", "/home/u/lib.py"],
-    totalSteps: 1000, execRecords: 1234, recorderId: "python")
-  let encoded = encodeMetadataResult(meta)
-  let rt = responseTypeByte(encoded)
-  doAssert rt.isOk
-  assertEq(rt.get(), rsMetadataResult, "response type")
-
+proc test_metadata_result_layout() {.raises: [].} =
+  ## MetadataResult: program, workdir, num_args, args, num_paths, paths,
+  ## exec_records, total_steps, recorder_id.
+  let expected = @[0x83'u8,
+    0x01, 0x70,          # program "p"
+    0x01, 0x77,          # workdir "w"
+    0x01, 0x01, 0x61,    # args ["a"]
+    0x00,                # paths []
+    0x05,                # exec_records
+    0x03,                # total_steps
+    0x01, 0x72]          # recorder_id "r"
+  let meta = MetadataResponse(program: "p", workdir: "w", args: @["a"],
+    paths: @[], execRecords: 5, totalSteps: 3, recorderId: "r")
+  let enc = encodeMetadataResult(meta)
+  doAssert enc == expected, "encode: " & $enc
   var pos = 1
-  let d = decodeMetadataResponse(encoded, pos)
-  doAssert d.isOk, "decodeMetadataResponse failed: " & d.error
+  let d = decodeMetadataResponse(expected, pos)
+  doAssert d.isOk, d.error
   let m = d.get()
-  doAssert m.program == meta.program and m.workdir == meta.workdir
-  doAssert m.args == meta.args and m.paths == meta.paths
-  assertEq(m.totalSteps, 1000'u64, "totalSteps")
-  assertEq(m.execRecords, 1234'u64, "execRecords")
-  doAssert m.recorderId == meta.recorderId
-  assertEq(pos, encoded.len, "whole MetadataResult consumed")
+  doAssert m.program == "p" and m.workdir == "w"
+  doAssert m.args == @["a"] and m.paths.len == 0
+  assertEq(m.execRecords, 5'u64, "exec_records")
+  assertEq(m.totalSteps, 3'u64, "total_steps")
+  doAssert m.recorderId == "r"
+  assertEq(pos, expected.len, "whole MetadataResult consumed")
 
   pos = 1
-  doAssert decodeMetadataResponse(encoded[0 ..< encoded.len - 2], pos).isErr,
+  doAssert decodeMetadataResponse(expected[0 ..< expected.len - 1], pos).isErr,
     "a truncated MetadataResult is refused"
 
-  echo "PASS: test_metadata_result_roundtrip"
+  echo "PASS: test_metadata_result_layout"
 
 # ---------------------------------------------------------------------------
-# test_step_result_roundtrip
+# StepResult layouts
 # ---------------------------------------------------------------------------
 
-proc test_step_result_roundtrip() {.raises: [].} =
-  let step = StepResponse(stepIndex: 77, eventKind: sekDeltaStep,
-    threadId: 3, globalPositionIndex: 0x1_0000_0000'u64)
-  let encoded = encodeStepResult(step)
-  assertEq(encoded[0], byte(rsStepResult), "response type byte")
+proc checkStep(bytes: seq[byte], s: StepResponse, what: string):
+    StepResponse {.raises: [].} =
+  let enc = encodeStepResult(s)
+  doAssert enc.isOk, what & ": " & enc.error
+  doAssert enc.get() == bytes, what & " encode: " & $enc.get()
   var pos = 1
-  let d = decodeStepResponse(encoded, pos)
-  doAssert d.isOk, "decodeStepResponse failed: " & d.error
-  let s = d.get()
-  assertEq(s.stepIndex, 77'u64, "stepIndex")
-  assertEq(s.eventKind, sekDeltaStep, "eventKind")
-  assertEq(s.threadId, 3'u64, "threadId")
-  assertEq(s.globalPositionIndex, 0x1_0000_0000'u64, "globalPositionIndex")
-  assertEq(pos, encoded.len, "whole StepResult consumed")
-
-  # event_kind is the exec record's tag; an unknown tag is refused.
-  let bad = @[byte(rsStepResult), 0x01, 0x7F, 0x00, 0x00]
+  let d = decodeStepResponse(bytes, pos)
+  doAssert d.isOk, what & " decode: " & d.error
+  assertEq(pos, bytes.len, what & ": whole StepResult consumed")
   pos = 1
-  doAssert decodeStepResponse(bad, pos).isErr, "unknown event kind refused"
+  doAssert decodeStepResponse(bytes[0 ..< bytes.len - 1], pos).isErr,
+    what & ": truncated StepResult refused"
+  d.get()
 
-  echo "PASS: test_step_result_roundtrip"
+proc test_step_result_position_layout() {.raises: [].} =
+  ## step_index, event_kind (the tag), thread_id, absolute
+  ## global_position_index. 100005 = varint A5 8D 06.
+  let bytes = @[0x84'u8, 0x01, 0x01, 0x02, 0xA5, 0x8D, 0x06]
+  let s = checkStep(bytes, StepResponse(stepIndex: 1,
+    eventKind: sekDeltaStep, threadId: 2, globalPositionIndex: 100_005),
+    "DeltaStep")
+  assertEq(s.stepIndex, 1'u64, "stepIndex")
+  assertEq(s.eventKind, sekDeltaStep, "eventKind")
+  assertEq(s.threadId, 2'u64, "threadId")
+  assertEq(s.globalPositionIndex, 100_005'u64, "globalPositionIndex")
+
+  let a = checkStep(@[0x84'u8, 0x00, 0x00, 0x00, 0x07],
+    StepResponse(stepIndex: 0, eventKind: sekAbsoluteStep, threadId: 0,
+      globalPositionIndex: 7), "AbsoluteStep")
+  assertEq(a.eventKind, sekAbsoluteStep, "eventKind")
+  assertEq(a.globalPositionIndex, 7'u64, "globalPositionIndex")
+
+  echo "PASS: test_step_result_position_layout"
+
+proc test_step_result_raise_layout() {.raises: [].} =
+  ## A Raise is followed by its fields as steps.dat encodes them:
+  ## exception type id, then the message, length-prefixed.
+  let bytes = @[0x84'u8, 0x02, 0x02, 0x00, 0x07, 0x04, 0x62, 0x6F, 0x6F, 0x6D]
+  let s = checkStep(bytes, StepResponse(stepIndex: 2, eventKind: sekRaise,
+    threadId: 0, fields: StepEvent(kind: sekRaise, exceptionTypeId: 7,
+      message: @[0x62'u8, 0x6F, 0x6F, 0x6D])), "Raise")
+  assertEq(s.eventKind, sekRaise, "eventKind")
+  assertEq(s.fields.kind, sekRaise, "fields kind")
+  assertEq(s.fields.exceptionTypeId, 7'u64, "exceptionTypeId")
+  doAssert s.fields.message == @[0x62'u8, 0x6F, 0x6F, 0x6D], "message"
+
+  let c = checkStep(@[0x84'u8, 0x05, 0x03, 0x01, 0x09],
+    StepResponse(stepIndex: 5, eventKind: sekCatch, threadId: 1,
+      fields: StepEvent(kind: sekCatch, catchExceptionTypeId: 9)), "Catch")
+  assertEq(c.fields.catchExceptionTypeId, 9'u64, "catch type id")
+
+  # Fields of another kind than event_kind are a caller error.
+  doAssert encodeStepResult(StepResponse(stepIndex: 2, eventKind: sekRaise,
+    fields: StepEvent(kind: sekCatch))).isErr, "mismatched fields refused"
+
+  echo "PASS: test_step_result_raise_layout"
+
+proc test_step_result_thread_layout() {.raises: [].} =
+  ## A thread record adds nothing: its thread_id is the thread it names.
+  for (tag, kind) in [(0x04'u8, sekThreadSwitch), (0x05'u8, sekThreadStart),
+                      (0x06'u8, sekThreadExit)]:
+    let bytes = @[0x84'u8, 0x03, tag, 0x05]
+    let s = checkStep(bytes, StepResponse(stepIndex: 3, eventKind: kind,
+      threadId: 5), $kind)
+    assertEq(s.eventKind, kind, "eventKind")
+    assertEq(s.threadId, 5'u64, "named thread")
+
+  # An unknown tag is refused.
+  var pos = 1
+  doAssert decodeStepResponse(@[0x84'u8, 0x01, 0x7F, 0x00], pos).isErr,
+    "unknown event kind refused"
+
+  echo "PASS: test_step_result_thread_layout"
 
 # ---------------------------------------------------------------------------
 # test_step_result_for_delta_step_is_absolute
@@ -553,7 +693,8 @@ proc test_step_result_roundtrip() {.raises: [].} =
 
 proc test_step_result_for_delta_step_is_absolute() {.raises: [].} =
   ## A StepResult answers with the decoded absolute position, never the
-  ## DeltaStep's stored delta.
+  ## DeltaStep's stored delta; a thread record with the thread it names; a
+  ## Raise with its fields.
   var ctfs = createCtfs()
   let wRes = initExecStreamWriter(ctfs, chunkSize = 64)
   doAssert wRes.isOk, wRes.error
@@ -563,7 +704,8 @@ proc test_step_result_for_delta_step_is_absolute() {.raises: [].} =
       StepEvent(kind: sekDeltaStep, lineDelta: 5),
       StepEvent(kind: sekRaise, exceptionTypeId: 1,
         message: @[0x62'u8, 0x6F, 0x6F, 0x6D]),
-      StepEvent(kind: sekDeltaStep, lineDelta: -3)]:
+      StepEvent(kind: sekDeltaStep, lineDelta: -3),
+      StepEvent(kind: sekThreadSwitch, threadId: 4)]:
     let r = ctfs.writeEvent(w, ev)
     doAssert r.isOk, r.error
   let f = ctfs.flush(w)
@@ -585,8 +727,9 @@ proc test_step_result_for_delta_step_is_absolute() {.raises: [].} =
     let sr = stepResultFor(reader, idx, threadId = 9)
     doAssert sr.isOk, sr.error
     let encoded = encodeStepResult(sr.get())
+    doAssert encoded.isOk, encoded.error
     var pos = 1
-    let d = decodeStepResponse(encoded, pos)
+    let d = decodeStepResponse(encoded.get(), pos)
     doAssert d.isOk, d.error
     let s = d.get()
     assertEq(s.stepIndex, idx, "stepIndex")
@@ -595,7 +738,19 @@ proc test_step_result_for_delta_step_is_absolute() {.raises: [].} =
     assertEq(s.globalPositionIndex, expected,
       "absolute global_position_index of step " & $idx)
 
-  doAssert stepResultFor(reader, 4, threadId = 0).isErr,
+  let raiseRes = stepResultFor(reader, 2, threadId = 9)
+  doAssert raiseRes.isOk, raiseRes.error
+  doAssert encodeStepResult(raiseRes.get()).get() ==
+    @[0x84'u8, 0x02, 0x02, 0x09, 0x01, 0x04, 0x62, 0x6F, 0x6F, 0x6D],
+    "Raise StepResult from the stream"
+
+  let switch = stepResultFor(reader, 4, threadId = 9)
+  doAssert switch.isOk, switch.error
+  assertEq(switch.get().threadId, 4'u64, "a thread record names its thread")
+  doAssert encodeStepResult(switch.get()).get() == @[0x84'u8, 0x04, 0x04, 0x04],
+    "ThreadSwitch StepResult from the stream"
+
+  doAssert stepResultFor(reader, 5, threadId = 0).isErr,
     "a step past the end is refused"
 
   echo "PASS: test_step_result_for_delta_step_is_absolute"
@@ -611,10 +766,11 @@ test_query_step_roundtrip()
 test_query_values_roundtrip()
 test_query_call_roundtrip()
 test_query_events_roundtrip()
-test_authenticate_roundtrip()
+test_authenticate_layout()
+test_authenticate_unknown_compression_bits()
 test_ping_roundtrip()
 test_error_response()
-test_auth_response()
+test_auth_result_layout()
 test_pong_response()
 test_block_data_response()
 test_frame_encoding()
@@ -625,7 +781,10 @@ test_large_varint_roundtrip()
 test_framed_request_roundtrip()
 test_version_zero_gets_status_4()
 test_negotiation_selects_version_and_compression()
-test_zstd_wraps_responses_after_auth()
-test_metadata_result_roundtrip()
-test_step_result_roundtrip()
+test_compression_wrapping_layout()
+test_compression_wrapping_refusals()
+test_metadata_result_layout()
+test_step_result_position_layout()
+test_step_result_raise_layout()
+test_step_result_thread_layout()
 test_step_result_for_delta_step_is_absolute()

@@ -8,13 +8,15 @@
 ## This module contains only the protocol definition and serialization.
 ## No networking code is included.
 ##
-## Session negotiation: the client's ``Authenticate`` names the protocol
-## version it speaks and the response compression it wants; the server's
-## ``AuthResult`` answers with the version and compression it selected
-## (`negotiateSession`). A client version of 0 is answered with status
-## `AuthStatusUnsupportedVersion` (4). Once an ``AuthResult`` selects
-## `cfZstd`, every later response payload travels as one Zstd frame
-## (`wrapResponse` / `unwrapResponse`); the ``AuthResult`` itself never does.
+## Session negotiation: the client's ``Authenticate`` names the highest
+## protocol version it speaks and the set of response compressions it
+## accepts; the server's ``AuthResult`` answers with the version of the
+## connection and the compression it chose (`negotiateSession`). A client
+## version of 0 is answered with status `AuthStatusUnsupportedVersion` (4).
+## Once an ``AuthResult`` selects `cfZstd`, every later response payload
+## starts with a one-byte flag, ``0x00`` raw or ``0x01`` Zstd, chosen per
+## response (`wrapResponse` / `unwrapResponse`); the ``AuthResult`` itself
+## and every response before it carry no flag.
 
 import results
 import codetracer_trace_writer/varint
@@ -61,7 +63,8 @@ type
     ecInternal         = 255
 
   CompressionFlag* = enum
-    ## Response compression, one byte on the wire.
+    ## The compression an ``AuthResult`` selects (a varint), and the flag
+    ## byte of a wrapped response.
     cfNone = 0x00
     cfZstd = 0x01
 
@@ -70,9 +73,20 @@ const
     ## The protocol version this implementation speaks. Version 0 is the
     ## unversioned protocol and is refused.
 
+  AuthStatusOk*: uint64 = 0
+    ## ``AuthResult`` status of an accepted connection; any other is an error.
+
   AuthStatusUnsupportedVersion*: uint64 = 4
     ## ``AuthResult`` status for a client whose version the server does not
     ## speak (a client version of 0).
+
+  CompressionZstdBit*: uint64 = 1
+    ## Bit 0 of Authenticate's ``compression`` set: the client accepts Zstd.
+    ## Other bits are compressions this implementation does not know; they
+    ## decode, and negotiation never selects them.
+
+  RecordingFieldVersion*: uint64 = 2
+    ## The first protocol version whose Authenticate carries ``recording``.
 
   RequestKindWireBytes*: array[RequestKind, byte] = [
     rkFetchBlock:    0x01'u8,
@@ -121,10 +135,16 @@ type
     count*: uint64
 
   AuthenticateRequest* = object
-    ## Wire: ``version: varint``, ``compression: u8``, ``token: bytes``.
+    ## Wire: ``version: varint``, ``compression: varint`` (a bit set),
+    ## ``token: bytes``, and from version 2 ``recording: bytes``.
     version*: uint64
-    compression*: CompressionFlag
+      ## The highest protocol version the client speaks.
+    compression*: uint64
+      ## Bit set of the response compressions the client accepts
+      ## (`CompressionZstdBit`).
     token*: seq[byte]
+    recording*: seq[byte]
+      ## On the wire only when ``version >= RecordingFieldVersion``.
 
   PingRequest* = object
     nonce*: uint64
@@ -170,11 +190,11 @@ type
     workdir*: string
     args*: seq[string]
     paths*: seq[string]
-    totalSteps*: uint64
-      ## Step records only (``AbsoluteStep`` and ``DeltaStep``).
     execRecords*: uint64
-      ## Every exec record, steps or not: the index space of ``QueryStep``,
-      ## ``QueryValues`` and the other per-record queries.
+      ## Every exec record, steps or not: every valid ``step_index`` is
+      ## below it.
+    totalSteps*: uint64
+      ## Logical steps only (``AbsoluteStep`` and ``DeltaStep`` records).
     recorderId*: string
 
   PongResponse* = object
@@ -182,20 +202,31 @@ type
 
   AuthResponse* = object
     status*: uint64
+      ## `AuthStatusOk` (0) or an error code.
     message*: string
     version*: uint64
-      ## The protocol version the server selected (its own on a refusal).
+      ## The protocol version of the connection (the server's highest on a
+      ## refusal).
     compression*: CompressionFlag
-      ## The compression every later response uses.
+      ## The compression later responses may use; `cfNone` on an error.
 
   StepResponse* = object
+    ## ``step_index``, ``event_kind``, ``thread_id``, then fields that
+    ## depend on the kind.
     stepIndex*: uint64
     eventKind*: StepEventKind
-      ## On the wire, the exec record's tag (``trace-events.md``).
+      ## On the wire, the exec record's tag in ``steps.dat``.
     threadId*: uint64
+      ## The thread the record runs on; for a thread record, the thread it
+      ## names.
     globalPositionIndex*: uint64
-      ## Always absolute: a ``DeltaStep`` is resolved against its chunk's
-      ## cursor before it is sent.
+      ## Position records (``AbsoluteStep``, ``DeltaStep``) only, and always
+      ## absolute: a ``DeltaStep`` is resolved by the server, never sent as
+      ## its delta.
+    fields*: StepEvent
+      ## ``Raise``, ``Catch`` and ``SourceReload`` only: the record, whose
+      ## fields follow as ``steps.dat`` encodes them. Its kind must be
+      ## ``eventKind``.
 
   SessionParams* = object
     ## What `negotiateSession` selected for an accepted client.
@@ -248,19 +279,14 @@ proc decodeString*(buf: openArray[byte], pos: var int): Result[string, string] =
     s[i] = char(data[i])
   ok(s)
 
-proc byteToCompression*(b: byte): Result[CompressionFlag, string] =
-  case b
-  of 0x00: ok(cfNone)
-  of 0x01: ok(cfZstd)
-  else: err("unknown compression flag: 0x" & $int(b))
-
 proc decodeCompression(buf: openArray[byte],
     pos: var int): Result[CompressionFlag, string] =
-  if pos >= buf.len:
-    return err("missing compression byte")
-  let c = ? byteToCompression(buf[pos])
-  pos += 1
-  ok(c)
+  ## An ``AuthResult`` compression: a varint, 0 or 1.
+  let v = ? decodeVarint(buf, pos)
+  case v
+  of 0: ok(cfNone)
+  of 1: ok(cfZstd)
+  else: err("unknown compression: " & $v)
 
 # ---------------------------------------------------------------------------
 # Frame encoding/decoding
@@ -317,8 +343,10 @@ proc encodeRequest*(req: Request): seq[byte] =
     encodeVarint(req.queryEvents.count, buf)
   of rkAuthenticate:
     encodeVarint(req.authenticate.version, buf)
-    buf.add(byte(ord(req.authenticate.compression)))
+    encodeVarint(req.authenticate.compression, buf)
     encodeBytes(req.authenticate.token, buf)
+    if req.authenticate.version >= RecordingFieldVersion:
+      encodeBytes(req.authenticate.recording, buf)
   of rkPing:
     encodeVarint(req.ping.nonce, buf)
 
@@ -384,13 +412,17 @@ proc decodeRequest*(buf: openArray[byte]): Result[Request, string] =
   of rkAuthenticate:
     let versionRes = decodeVarint(buf, pos)
     if versionRes.isErr: return err("Authenticate version: " & versionRes.error)
-    let compRes = decodeCompression(buf, pos)
+    let compRes = decodeVarint(buf, pos)
     if compRes.isErr: return err("Authenticate compression: " & compRes.error)
     let tokenRes = decodeBytes(buf, pos)
     if tokenRes.isErr: return err("Authenticate token: " & tokenRes.error)
     var req = Request(kind: rkAuthenticate)
     req.authenticate = AuthenticateRequest(version: versionRes.get(),
       compression: compRes.get(), token: tokenRes.get())
+    if versionRes.get() >= RecordingFieldVersion:
+      let recRes = decodeBytes(buf, pos)
+      if recRes.isErr: return err("Authenticate recording: " & recRes.error)
+      req.authenticate.recording = recRes.get()
     ok(req)
   of rkPing:
     let v = decodeVarint(buf, pos)
@@ -429,13 +461,15 @@ proc decodeErrorResponse*(buf: openArray[byte], pos: var int): Result[ErrorRespo
 proc encodeAuthResult*(status: uint64, message: string, version: uint64,
     compression: CompressionFlag): seq[byte] =
   ## Encode an authentication result: ``status: varint``,
-  ## ``message: string``, ``version: varint``, ``compression: u8``.
+  ## ``message: bytes``, ``version: varint``, ``compression: varint``.
+  ## A nonzero status always carries compression 0.
   var buf: seq[byte]
   buf.add(byte(rsAuthResult))
   encodeVarint(status, buf)
   encodeString(message, buf)
   encodeVarint(version, buf)
-  buf.add(byte(ord(compression)))
+  let c = if status == AuthStatusOk: compression else: cfNone
+  encodeVarint(uint64(ord(c)), buf)
   result = buf
 
 proc encodeAuthResponse*(a: AuthResponse): seq[byte] =
@@ -451,26 +485,38 @@ proc decodeAuthResponse*(buf: openArray[byte], pos: var int): Result[AuthRespons
   if versionRes.isErr: return err("auth version: " & versionRes.error)
   let compRes = decodeCompression(buf, pos)
   if compRes.isErr: return err("auth compression: " & compRes.error)
+  if statusRes.get() != AuthStatusOk and compRes.get() != cfNone:
+    return err("auth compression: an AuthResult with status " &
+      $statusRes.get() & " selects a compression")
   ok(AuthResponse(status: statusRes.get(), message: msgRes.get(),
     version: versionRes.get(), compression: compRes.get()))
+
+proc checkAuthResult*(offered: uint64,
+    a: AuthResponse): Result[void, string] =
+  ## The client's check of an ``AuthResult`` against the compressions it
+  ## offered: the server never selects one the client did not offer.
+  if a.compression == cfZstd and (offered and CompressionZstdBit) == 0:
+    return err("server selected Zstd, which the client did not offer")
+  ok()
 
 proc negotiateSession*(req: AuthenticateRequest,
     serverVersion: uint64 = QueryProtocolVersion,
     zstdAvailable = true): Result[SessionParams, AuthResponse] =
   ## The server's side of the handshake, before the token is checked.
   ##
-  ## A client version of 0 is refused: the error is the ``AuthResult`` to
-  ## send, status `AuthStatusUnsupportedVersion`, carrying the server's
-  ## version and no compression. Otherwise the session speaks the lower of
-  ## the two versions and uses Zstd only when the client asked for it and
-  ## the server has it.
+  ## A client version of 0 is malformed: the error is the ``AuthResult`` to
+  ## send (after which the server closes the connection), status
+  ## `AuthStatusUnsupportedVersion`, carrying the server's highest version
+  ## and compression 0. Otherwise the connection speaks the lower of the two
+  ## highest versions and uses Zstd only when the client offered it and the
+  ## server has it; offered bits it does not know are ignored.
   if req.version == 0:
     return err(AuthResponse(status: AuthStatusUnsupportedVersion,
-      message: "unsupported protocol version 0; server speaks " &
-        $serverVersion,
+      message: "unsupported protocol version",
       version: serverVersion, compression: cfNone))
   let compression =
-    if req.compression == cfZstd and zstdAvailable: cfZstd else: cfNone
+    if (req.compression and CompressionZstdBit) != 0 and zstdAvailable: cfZstd
+    else: cfNone
   ok(SessionParams(version: min(req.version, serverVersion),
     compression: compression))
 
@@ -478,63 +524,98 @@ proc negotiateSession*(req: AuthenticateRequest,
 # Response compression
 # ---------------------------------------------------------------------------
 
-const MaxUnwrappedResponseBytes* = int(high(uint32))
-  ## The largest response a frame can carry uncompressed (its length is a
-  ## ``u32``), and so the default ceiling on an unwrapped Zstd response.
+proc ZSTD_getErrorCode(code: csize_t): cint
+  {.importc, header: "<zstd_errors.h>".}
 
-proc wrapResponse*(payload: openArray[byte],
-    compression: CompressionFlag): Result[seq[byte], string] =
-  ## The frame payload for a response once the session's compression is
-  ## known: the response itself under `cfNone`, one Zstd frame of it under
-  ## `cfZstd`.
-  case compression
+const
+  ZstdErrorDstSizeTooSmall = cint(70)
+    ## ``ZSTD_error_dstSize_tooSmall``, a stable value of ``zstd_errors.h``.
+
+  MaxUnwrappedResponseBytes* = int(high(uint32))
+    ## The largest response a frame can carry uncompressed (its length is a
+    ## ``u32``), and so the default ceiling on an unwrapped Zstd response.
+
+proc wrapResponse*(payload: openArray[byte], session: CompressionFlag,
+    compress = true): Result[seq[byte], string] =
+  ## The frame payload of a response sent after the ``AuthResult``.
+  ##
+  ## Under a session without compression, the response itself. Under a Zstd
+  ## session, ``[flag: 1 byte][payload]``: ``0x01`` and the response
+  ## compressed when ``compress``, else ``0x00`` and the response as is.
+  case session
   of cfNone:
     ok(@payload)
   of cfZstd:
+    if not compress:
+      var raw = newSeqOfCap[byte](payload.len + 1)
+      raw.add(byte(cfNone))
+      raw.add(payload)
+      return ok(raw)
     let bound = ZSTD_compressBound(csize_t(payload.len))
-    var dst = newSeq[byte](int(bound))
+    var dst = newSeq[byte](1 + int(bound))
+    dst[0] = byte(cfZstd)
     let src = if payload.len == 0: nil else: unsafeAddr payload[0]
-    let written = ZSTD_compress(addr dst[0], csize_t(dst.len), src,
+    let written = ZSTD_compress(addr dst[1], csize_t(dst.len - 1), src,
       csize_t(payload.len), 3)
     if ZSTD_isError(written) != 0:
       return err("zstd compress failed: " & $ZSTD_getErrorName(written))
-    dst.setLen(int(written))
+    dst.setLen(1 + int(written))
     ok(dst)
 
-proc unwrapResponse*(payload: openArray[byte], compression: CompressionFlag,
+proc unwrapResponse*(payload: openArray[byte], session: CompressionFlag,
     maxBytes: int = MaxUnwrappedResponseBytes): Result[seq[byte], string] =
-  ## Inverse of `wrapResponse`. Under `cfZstd` the payload must be exactly
-  ## one Zstd frame that records its content size, at most ``maxBytes``.
-  case compression
+  ## Inverse of `wrapResponse`: the response (message type and fields).
+  ##
+  ## Under a Zstd session the first byte is the flag; any flag but ``0x00``
+  ## and ``0x01`` is refused. A ``0x01`` body is Zstd data that must
+  ## decompress, whole, to at most ``maxBytes``; a frame need not record its
+  ## content size.
+  case session
   of cfNone:
-    ok(@payload)
+    return ok(@payload)
   of cfZstd:
-    if payload.len == 0:
-      return err("empty response where a Zstd frame was expected")
-    let src = unsafeAddr payload[0]
-    let frameLen = ZSTD_findFrameCompressedSize(src, csize_t(payload.len))
-    if ZSTD_isError(frameLen) != 0:
-      return err("response is not a Zstd frame: " &
-        $ZSTD_getErrorName(frameLen))
-    if int(frameLen) != payload.len:
-      return err("response has " & $(payload.len - int(frameLen)) &
-        " bytes after its Zstd frame")
-    let size = ZSTD_getFrameContentSize(src, csize_t(payload.len))
-    if size == ZSTD_CONTENTSIZE_UNKNOWN or size == ZSTD_CONTENTSIZE_ERROR:
-      return err("Zstd response frame does not record its content size")
+    discard
+  if payload.len == 0:
+    return err("response has no compression flag")
+  case payload[0]
+  of 0x00:
+    return ok(@(payload.toOpenArray(1, payload.len - 1)))
+  of 0x01:
+    discard
+  else:
+    return err("unknown compression flag: 0x" & $int(payload[0]))
+  if payload.len == 1:
+    return err("Zstd response has no data")
+  let src = unsafeAddr payload[1]
+  let srcLen = csize_t(payload.len - 1)
+  let size = ZSTD_getFrameContentSize(src, srcLen)
+  if size == ZSTD_CONTENTSIZE_ERROR:
+    return err("response is not Zstd data")
+  var capacity: int
+  var exact = false
+  if size != ZSTD_CONTENTSIZE_UNKNOWN:
     if size > culonglong(maxBytes):
       return err("Zstd response of " & $uint64(size) &
         " bytes exceeds the limit of " & $maxBytes)
-    var dst = newSeq[byte](int(size))
-    let dstPtr = if dst.len == 0: nil else: addr dst[0]
-    let n = zstdDecompressShared(dstPtr, csize_t(dst.len), src,
-      csize_t(payload.len))
-    if ZSTD_isError(n) != 0:
+    capacity = int(size)
+    # Exact only when the data is a single frame; concatenated frames
+    # grow below like an unknown size.
+    let frameLen = ZSTD_findFrameCompressedSize(src, srcLen)
+    exact = ZSTD_isError(frameLen) == 0 and frameLen == srcLen
+  else:
+    capacity = min(maxBytes, max(4096, 4 * int(srcLen)))
+  while true:
+    var dst = newSeq[byte](max(capacity, 1))
+    let n = zstdDecompressShared(addr dst[0], csize_t(capacity), src, srcLen)
+    if ZSTD_isError(n) == 0:
+      dst.setLen(int(n))
+      return ok(dst)
+    if ZSTD_getErrorCode(n) != ZstdErrorDstSizeTooSmall or exact:
       return err("zstd decompress failed: " & $ZSTD_getErrorName(n))
-    if int(n) != dst.len:
-      return err("Zstd response decompressed to " & $uint64(n) &
-        " bytes, frame header says " & $dst.len)
-    ok(dst)
+    if capacity >= maxBytes:
+      return err("Zstd response exceeds the limit of " & $maxBytes &
+        " bytes")
+    capacity = if capacity > maxBytes div 2: maxBytes else: capacity * 2
 
 # ---------------------------------------------------------------------------
 # MetadataResult / StepResult
@@ -557,16 +638,17 @@ proc decodeStringList(buf: openArray[byte],
   ok(items)
 
 proc encodeMetadataResult*(m: MetadataResponse): seq[byte] =
-  ## Encode a metadata result: ``program``, ``workdir``, ``args``,
-  ## ``paths``, ``total_steps``, ``exec_records``, ``recorder_id``.
+  ## Encode a metadata result: ``program``, ``workdir``, ``num_args`` and
+  ## ``args``, ``num_paths`` and ``paths``, ``exec_records``,
+  ## ``total_steps``, ``recorder_id``.
   var buf: seq[byte]
   buf.add(byte(rsMetadataResult))
   encodeString(m.program, buf)
   encodeString(m.workdir, buf)
   encodeStringList(m.args, buf)
   encodeStringList(m.paths, buf)
-  encodeVarint(m.totalSteps, buf)
   encodeVarint(m.execRecords, buf)
+  encodeVarint(m.totalSteps, buf)
   encodeString(m.recorderId, buf)
   result = buf
 
@@ -582,8 +664,8 @@ proc decodeMetadataResponse*(buf: openArray[byte],
   field(m.workdir, decodeString(buf, pos), "workdir")
   field(m.args, decodeStringList(buf, pos), "args")
   field(m.paths, decodeStringList(buf, pos), "paths")
-  field(m.totalSteps, decodeVarint(buf, pos), "total_steps")
   field(m.execRecords, decodeVarint(buf, pos), "exec_records")
+  field(m.totalSteps, decodeVarint(buf, pos), "total_steps")
   field(m.recorderId, decodeString(buf, pos), "recorder_id")
   ok(m)
 
@@ -599,16 +681,36 @@ const StepEventKindTags: array[StepEventKind, byte] = [
   sekSourceReload: TagSourceReload,
 ]
 
-proc encodeStepResult*(s: StepResponse): seq[byte] =
+const
+  PositionKinds = {sekAbsoluteStep, sekDeltaStep}
+  ThreadKinds = {sekThreadSwitch, sekThreadStart, sekThreadExit}
+  FieldKinds = {sekRaise, sekCatch, sekSourceReload}
+
+proc encodeStepResult*(s: StepResponse): Result[seq[byte], string] =
   ## Encode a step result: ``step_index``, ``event_kind`` (the exec record's
-  ## tag), ``thread_id``, ``global_position_index`` (absolute), all varints.
+  ## tag), ``thread_id``, all varints, then by kind: a position record's
+  ## absolute ``global_position_index``; nothing for a thread record;
+  ## ``Raise``, ``Catch`` and ``SourceReload`` fields as ``steps.dat``
+  ## encodes them. Other kinds have no StepResult form and are refused.
   var buf: seq[byte]
   buf.add(byte(rsStepResult))
   encodeVarint(s.stepIndex, buf)
   encodeVarint(uint64(StepEventKindTags[s.eventKind]), buf)
   encodeVarint(s.threadId, buf)
-  encodeVarint(s.globalPositionIndex, buf)
-  result = buf
+  if s.eventKind in PositionKinds:
+    encodeVarint(s.globalPositionIndex, buf)
+  elif s.eventKind in ThreadKinds:
+    discard
+  elif s.eventKind in FieldKinds:
+    if s.fields.kind != s.eventKind:
+      return err("StepResult of kind " & $s.eventKind & " given fields of " &
+        $s.fields.kind)
+    var rec: seq[byte]
+    encodeStepEvent(s.fields, rec)
+    buf.add(rec.toOpenArray(1, rec.len - 1))  # the fields, without the tag
+  else:
+    return err("no StepResult form for a " & $s.eventKind & " record")
+  ok(buf)
 
 proc decodeStepResponse*(buf: openArray[byte],
     pos: var int): Result[StepResponse, string] =
@@ -627,21 +729,51 @@ proc decodeStepResponse*(buf: openArray[byte],
     return err("step event_kind: unknown exec record tag " & $tag.get())
   let tid = decodeVarint(buf, pos)
   if tid.isErr: return err("step thread_id: " & tid.error)
-  let gpi = decodeVarint(buf, pos)
-  if gpi.isErr: return err("step global_position_index: " & gpi.error)
-  ok(StepResponse(stepIndex: idx.get(), eventKind: kind, threadId: tid.get(),
-    globalPositionIndex: gpi.get()))
+  var s = StepResponse(stepIndex: idx.get(), eventKind: kind,
+    threadId: tid.get())
+  if kind in PositionKinds:
+    let gpi = decodeVarint(buf, pos)
+    if gpi.isErr: return err("step global_position_index: " & gpi.error)
+    s.globalPositionIndex = gpi.get()
+  elif kind in ThreadKinds:
+    discard
+  elif kind in FieldKinds:
+    # The fields are the record as steps.dat holds it, minus its tag.
+    var rec = newSeqOfCap[byte](1 + buf.len - pos)
+    rec.add(StepEventKindTags[kind])
+    rec.add(buf.toOpenArray(pos, buf.len - 1))
+    var recPos = 0
+    let ev = decodeStepEvent(rec, recPos, allowSourceReload = true)
+    if ev.isErr: return err("step " & $kind & " fields: " & ev.error)
+    s.fields = ev.get()
+    pos += recPos - 1
+  else:
+    return err("step event_kind: no StepResult form for a " & $kind &
+      " record")
+  ok(s)
 
 proc stepResultFor*(r: var ExecStreamReader, stepIndex: uint64,
     threadId: uint64): Result[StepResponse, string] =
-  ## The ``StepResult`` for exec record ``stepIndex``: its kind and its
-  ## absolute ``global_position_index``, resolved through its chunk's cursor
-  ## (`eventPosition`), so a ``DeltaStep`` is never answered with its delta.
-  ## ``threadId`` is the thread the server attributes the record to.
+  ## The ``StepResult`` for exec record ``stepIndex``. A position record
+  ## carries its absolute ``global_position_index``, resolved through its
+  ## chunk's cursor (`eventPosition`), so a ``DeltaStep`` is never answered
+  ## with its delta. A thread record's ``thread_id`` is the thread it names;
+  ## any other record's is ``threadId``, the thread the server attributes it
+  ## to. ``Raise``, ``Catch`` and ``SourceReload`` carry the record.
   let ev = ? r.readEvent(stepIndex)
-  let position = ? r.eventPosition(stepIndex)
-  ok(StepResponse(stepIndex: stepIndex, eventKind: ev.kind,
-    threadId: threadId, globalPositionIndex: position))
+  var s = StepResponse(stepIndex: stepIndex, eventKind: ev.kind,
+    threadId: threadId)
+  case ev.kind
+  of sekAbsoluteStep, sekDeltaStep:
+    s.globalPositionIndex = ? r.eventPosition(stepIndex)
+  of sekThreadSwitch: s.threadId = ev.threadId
+  of sekThreadStart: s.threadId = ev.startThreadId
+  of sekThreadExit: s.threadId = ev.exitThreadId
+  of sekRaise, sekCatch, sekSourceReload: s.fields = ev
+  of sekDeltaColumn:
+    return err("exec record " & $stepIndex &
+      " is a DeltaColumn, which has no StepResult form")
+  ok(s)
 
 proc encodePong*(nonce: uint64): seq[byte] =
   ## Encode a pong response.
