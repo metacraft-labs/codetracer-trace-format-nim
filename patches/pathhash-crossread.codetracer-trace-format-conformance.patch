@@ -1,0 +1,275 @@
+From b4b01b4d3e6bd603a4745cedbcdbceb8d70de662 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 08:41:31 +0000
+Subject: [PATCH] test: a Nim-written pathhash.dat reads alike and hashes the
+ content
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The trace format gained pathhash.dat (internal-files.md, "pathhash.dat —
+source content hashes"): one 17-byte record per paths.dat id, kind and
+the XXH3-128 of the source's whole content in canonical byte order. A
+reader compares that digest with the hash of a local file computed by
+its own language's XXH3-128, so a digest the Nim writer stores that
+another implementation would compute differently would make every
+recorded source read as a different file, with no error.
+
+The new driver writes a trace with the Nim writer holding a path whose
+file exists, one that does not (kind = 0), and two versions of one path
+whose file changes in between. The Rust half reads the member with the
+Rust CtfsReader, requires one record per paths.dat id and the Nim
+reader's record for each, and recomputes every kind = 1 digest from the
+registered content with twox-hash's XXH3-128.
+---
+ Cargo.lock                          |   1 +
+ Cargo.toml                          |   3 +
+ README.md                           |   1 +
+ nim/test_nim_pathhash_crossread.nim | 105 ++++++++++++++++++++++++++++
+ tests/nim_pathhash_crossread.rs     |  82 ++++++++++++++++++++++
+ 5 files changed, 192 insertions(+)
+ create mode 100644 nim/test_nim_pathhash_crossread.nim
+ create mode 100644 tests/nim_pathhash_crossread.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index df976c6..70c0de8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -182,6 +182,7 @@ dependencies = [
+  "serde_json",
+  "sha2",
+  "tempfile",
++ "twox-hash",
+  "zstd",
+  "zstd-safe",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index b7b2f4e..3a5010e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -45,6 +45,9 @@ libc = "0.2"
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1.0"
+ sha2 = "0.10"
++# `nim_pathhash_crossread` recomputes the Nim writer's pathhash.dat digests
++# with an XXH3-128 that is not the Nim one.
++twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_128"] }
+ tempfile = "3"
+ zstd = "0.13"
+ zstd-safe = "7.2"
+diff --git a/README.md b/README.md
+index 9cf88e1..0939c7e 100644
+--- a/README.md
++++ b/README.md
+@@ -26,6 +26,7 @@ the other before it lands.
+ | `test_nim_io_event_stream_crossread` | `nim_io_event_stream_crossread.rs` | A Nim-written `events.dat`, decoded by the Rust `IoEventStreamReader`: every record's kind, step, metadata and content. |
+ | `test_nim_step_map_crossread` | `nim_step_map_crossread.rs` | Every `step-map.ns` lookup answered by the Nim and the Rust reader, lookups of line 0 included. |
+ | `test_nim_declared_root_crossread` | `nim_declared_root_crossread.rs` | One Nim-written trace rebuilt with an auto-filled root, a 64-slot root (the trace past slot 30 in both) and 1024- and 2048-byte blocks: the geometry, member count and path, function and step counts the Nim and the Rust readers read, which must be the base trace's. |
++| `test_nim_pathhash_crossread` | `nim_pathhash_crossread.rs` | A Nim-written `pathhash.dat` — a hashed path, a `kind = 0` path and two versions of one path — read by the Rust `CtfsReader`: one record per path id, the same records, and each digest the `twox-hash` XXH3-128 of the content. |
+ | `test_nim_reads_shared_trace_storage_fixtures` | — | The Nim parser reads the trace-storage fixtures the Rust implementation's tests read (`codetracer_ctfs/tests/fixtures/trace_storage`) to the same values. |
+ 
+ A driver writes a container with the Nim writer, records what the Nim reader
+diff --git a/nim/test_nim_pathhash_crossread.nim b/nim/test_nim_pathhash_crossread.nim
+new file mode 100644
+index 0000000..5e8a575
+--- /dev/null
++++ b/nim/test_nim_pathhash_crossread.nim
+@@ -0,0 +1,105 @@
++## A Nim-written `pathhash.dat` is read by the Rust container reader to the
++## same records, and each digest is the XXH3-128 an independent implementation
++## computes from the source.
++##
++## `internal-files.md` §"`pathhash.dat` — source content hashes": one 17-byte
++## record per `paths.dat` id — `kind` (0 = no hash, 1 = xxh3-128) and the
++## XXH3-128 of the file's whole content, big-endian (canonical), all zero when
++## `kind = 0` — and a path version carries the hash of its own content.
++##
++## The test writes a container with the Nim writer: a path whose file exists,
++## one that does not (`kind = 0`), and two versions of one path whose file
++## changes between them. It checks the Nim reader's `pathHash` for each id,
++## saves each hashed version's content, and hands the container and those
++## answers to the Rust half, `tests/nim_pathhash_crossread.rs`. That reads the
++## member with the Rust `CtfsReader`, requires one record per path id, the same
++## record for every id, and, for every `kind = 1` record, the digest the Rust
++## `twox-hash` XXH3-128 gives the saved content. A missing `cargo` fails the
++## test (`crossread_harness.nim`).
++##
++## No mocks: the production writer, the production readers.
++
++import std/[os, options, strutils]
++import crossread_harness
++import results
++import codetracer_ctfs/container
++import codetracer_trace_writer/multi_stream_writer
++import codetracer_trace_writer/new_trace_reader
++
++proc fail(msg: string) =
++  echo "FAIL: ", msg
++  quit(1)
++
++proc hexOf(d: openArray[byte]): string =
++  for b in d:
++    result.add(toHex(b, 2).toLowerAscii)
++
++proc main() =
++  let tmp = getTempDir() / ("ct_pathhash_crossread_" & $getCurrentProcessId())
++  removeDir(tmp)
++  createDir(tmp)
++  let bundle = tmp / "trace.ct"
++  let src = tmp / "src"
++  createDir(src)
++  let present = src / "main.py"
++  let missing = src / "gone.py"
++  let versioned = src / "reloaded.py"
++  writeFile(present, "print(\"hello\")\n")
++  writeFile(versioned, "x = 1\n")
++
++  # --- write ---------------------------------------------------------------
++  var w = initMultiStreamWriter(bundle, "pathhash_crossread",
++    recordingId = "01949fcc-7d92-7e9c-aaaa-eeeeeeeeeeee").get()
++  if w.enableLineCountTable().isErr: fail("enableLineCountTable")
++  # Each hashed id's content, as it was when the id was registered.
++  var contentOf: seq[(uint64, string)]
++  let idPresent = w.registerPath(present, lineCount = 1).get()
++  contentOf.add((idPresent, readFile(present)))
++  let idMissing = w.registerPath(missing, lineCount = 1).get()
++  let idV1 = w.registerPath(versioned, lineCount = 1).get()
++  contentOf.add((idV1, readFile(versioned)))
++  writeFile(versioned, "x = 1\ny = 2\n")
++  let idV2 = w.registerPathVersion(versioned, 2).get()
++  contentOf.add((idV2, readFile(versioned)))
++  if w.registerStep(idPresent, 1, []).isErr: fail("registerStep")
++  if w.close().isErr: fail("close")
++  writeFile(bundle, w.toBytes())
++  w.closeCtfs()
++
++  # --- the Nim answers -----------------------------------------------------
++  let reader = openNewTraceFromBytes(readCtfsFromFile(bundle).get())
++  if reader.isErr: fail("the Nim reader refuses the container: " & reader.error)
++  let r = reader.get()
++  if r.pathCount() != 4: fail("expected 4 path ids, got " & $r.pathCount())
++  var answers = ""
++  var kinds = newSeq[uint8]()
++  for id in 0'u64 ..< r.pathCount():
++    let h = r.pathHash(id)
++    if h.isErr or h.get().isNone:
++      fail("the Nim reader has no pathhash record for path " & $id)
++    let rec = h.get().get()
++    kinds.add(rec.kind)
++    var contentFile = "-"
++    for (cid, content) in contentOf:
++      if cid == id:
++        contentFile = tmp / ("content-" & $id)
++        writeFile(contentFile, content)
++    answers.add($id & " " & $rec.kind & " " & hexOf(rec.digest) & " " &
++      contentFile & "\n")
++  if kinds[int(idMissing)] != 0: fail("a missing file must have kind 0")
++  for id in [idPresent, idV1, idV2]:
++    if kinds[int(id)] != 1: fail("path " & $id & " must be hashed (kind 1)")
++  let answersPath = bundle & ".answers.txt"
++  writeFile(answersPath, answers)
++  echo "PASS: the Nim reader answers one pathhash record per path id"
++
++  # --- the Rust answers ----------------------------------------------------
++  let res = runRustHalf("nim_pathhash_crossread",
++    @[("CT_NIM_PATHHASH_FIXTURE", bundle),
++      ("CT_NIM_PATHHASH_ANSWERS", answersPath)])
++  if res.code != 0:
++    fail("the Rust reader reads pathhash.dat differently:\n" & res.output)
++  echo "PASS: the Rust reader reads the same records and the same digests"
++  removeDir(tmp)
++
++main()
+diff --git a/tests/nim_pathhash_crossread.rs b/tests/nim_pathhash_crossread.rs
+new file mode 100644
+index 0000000..ec3db0e
+--- /dev/null
++++ b/tests/nim_pathhash_crossread.rs
+@@ -0,0 +1,82 @@
++//! A Nim-written `pathhash.dat` reads the same through the Rust container
++//! reader, and every digest in it is the XXH3-128 an independent
++//! implementation computes (`internal-files.md` §"`pathhash.dat` — source
++//! content hashes").
++//!
++//! Driven by the Nim test `nim/test_nim_pathhash_crossread.nim`. It writes a
++//! container with the Nim writer — a path whose file exists, one that does
++//! not, and two versions of one path — and runs this test with:
++//!
++//! - `CT_NIM_PATHHASH_FIXTURE` — the Nim-written `.ct`;
++//! - `CT_NIM_PATHHASH_ANSWERS` — one row per path id: `id kind digest file`,
++//!   the digest as 32 hex digits and `file` the content the id was registered
++//!   with, or `-` for none.
++//!
++//! This reads `pathhash.dat` with the Rust `CtfsReader` and requires one
++//! 17-byte record per `paths.dat` id, the Nim reader's record for every id,
++//! and for every `kind = 1` record the `twox-hash` XXH3-128 of the content,
++//! big-endian. Without the variables (the Rust suite run on its own) there is
++//! no fixture and the test does nothing.
++
++use codetracer_ctfs::CtfsReader;
++use twox_hash::XxHash3_128;
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++#[test]
++fn nim_pathhash_records_read_alike_and_hash_the_content() {
++    let fixture = match std::env::var("CT_NIM_PATHHASH_FIXTURE") {
++        Ok(p) if !p.is_empty() => p,
++        _ => {
++            eprintln!("CT_NIM_PATHHASH_FIXTURE unset: run through the Nim driver for the cross-read");
++            return;
++        }
++    };
++    let answers = std::fs::read_to_string(std::env::var("CT_NIM_PATHHASH_ANSWERS").expect("CT_NIM_PATHHASH_ANSWERS with the fixture"))
++        .expect("read the Nim answers");
++
++    let mut ctfs = CtfsReader::open(std::path::Path::new(&fixture)).expect("open the Nim container");
++    let offsets = ctfs.file_size("paths.off").expect("the Nim container carries paths.off");
++    let path_count = offsets / 8 - 1;
++    let member = ctfs.read_file("pathhash.dat").expect("the Nim container carries pathhash.dat");
++    assert_eq!(
++        member.len() as u64,
++        path_count * 17,
++        "pathhash.dat must hold one 17-byte record per paths.dat id ({path_count} ids)"
++    );
++
++    let mut compared = 0;
++    let mut hashed = 0;
++    let mut unhashed = 0;
++    for row in answers.lines().filter(|l| !l.trim().is_empty()) {
++        let f: Vec<&str> = row.split_whitespace().collect();
++        assert_eq!(f.len(), 4, "malformed answer row {row:?}");
++        let id: usize = f[0].parse().unwrap();
++        let kind: u8 = f[1].parse().unwrap();
++        let record = &member[id * 17..(id + 1) * 17];
++        assert_eq!(
++            record[0], kind,
++            "path {id}: the Rust reader reads kind {}, the Nim reader {kind}",
++            record[0]
++        );
++        assert_eq!(hex(&record[1..]), f[2], "path {id}: the digest differs between the readers");
++        match kind {
++            0 => {
++                assert!(record[1..].iter().all(|b| *b == 0), "path {id}: a kind 0 record's hash must be zero");
++                unhashed += 1;
++            }
++            1 => {
++                let content = std::fs::read(f[3]).expect("the content the path was registered with");
++                let digest = XxHash3_128::oneshot(&content).to_be_bytes();
++                assert_eq!(&record[1..], &digest[..], "path {id}: the digest is not the XXH3-128 of the content");
++                hashed += 1;
++            }
++            other => panic!("path {id}: unknown kind {other}"),
++        }
++        compared += 1;
++    }
++    assert_eq!(compared as u64, path_count, "the answers must cover every path id");
++    assert!(hashed >= 3 && unhashed >= 1, "the fixture must hold hashed paths and a kind 0 path");
++}
+
+base-commit: f49dd51eb0601778af2543e83734f071998d2a47
+-- 
+2.43.0
+
