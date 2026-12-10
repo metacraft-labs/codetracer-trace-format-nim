@@ -230,6 +230,9 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
   var idx = blockIndex
   var currentLevelBlock = rootBlock
   var level: uint32 = 1
+  # The previous level's chain block, when this walk crosses into a new level
+  # and writes the chain pointer into it; 0 when the walk writes none.
+  var chainedFrom: uint64 = 0
 
   # Walk up through levels until we find which level contains this index.
   while true:
@@ -256,6 +259,7 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
       let newBlock = c.allocBlock()
       c.zeroBlock(newBlock)
       c.writePtr(currentLevelBlock, usable, newBlock)
+      chainedFrom = currentLevelBlock
       currentLevelBlock = newBlock
     else:
       currentLevelBlock = chainPtr
@@ -264,9 +268,17 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
   let res = c.navigateAndInsert(currentLevelBlock, level, idx, dataBlock, usable)
 
   # Flush the mapping block(s) when streaming so the data block pointer
-  # is visible to concurrent readers and persists in the final file.
+  # is visible to concurrent readers and persists in the final file: the
+  # root, the chain block whose pointer this walk set, and the block of the
+  # level the walk descends from. Nothing else flushes a chain block other
+  # than the root once its own level is full, so when the crossing falls in a
+  # later publication than that level's last insert, the chain pointer to
+  # level 3 or deeper would otherwise never reach the file, not even at
+  # `closeCtfs`.
   if res.isOk and c.streaming:
     c.flushBlock(rootBlock)
+    if chainedFrom != 0 and chainedFrom != rootBlock:
+      c.flushBlock(chainedFrom)
     if currentLevelBlock != rootBlock:
       c.flushBlock(currentLevelBlock)
 

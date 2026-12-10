@@ -184,6 +184,47 @@ proc test_a_level_2_chain_pointer_set_in_a_later_window_is_published() {.raises:
   streamInWindows("l2chain", [127, 3])
   echo "PASS: test_a_level_2_chain_pointer_set_in_a_later_window_is_published"
 
+proc test_a_level_3_chain_pointer_set_in_a_later_window_is_published() {.raises: [].} =
+  ## The first window fills levels 1 and 2 exactly (127 + 127^2 = 16256
+  ## blocks), so its publication is the last one that sees the level-2 block
+  ## change as a level-2 block. The second window crosses into level 3, which
+  ## writes the level-2 block's chain pointer: that block is neither the
+  ## member's mapping root nor the level-3 block the walk descends from, and
+  ## it has to be published again, or a reader of the file finds no chain
+  ## pointer to level 3.
+  streamInWindows("l3chain", [16256, 3])
+  echo "PASS: test_a_level_3_chain_pointer_set_in_a_later_window_is_published"
+
+proc test_a_chain_pointer_set_in_a_later_publication_is_published_at_every_level() {.raises: [].} =
+  ## The same at every level a member can cross into: placing the first index
+  ## of level k sets the chain pointer of the level-(k-1) block, which an
+  ## earlier publication wrote. Placed sparsely, as in
+  ## `test_every_level_up_to_five_is_addressable`, with a publication after
+  ## each index, and each index resolved through the file as it stands then.
+  let path = tmpPath("chains")
+  var c = createCtfsStreaming(path, blockSize = 1024).get()
+  let usable = c.usableEntries()
+  let root = c.freshRoot()
+  var placed: seq[(uint64, uint64)] = @[]
+  for level in 1'u32 .. MaxChainLevels:
+    let idx = firstIndexOfLevel(usable, level)
+    let data = c.allocBlock()
+    let r = c.insertDataBlock(root, idx, data)
+    doAssert r.isOk, "index " & $idx & ": " & r.error
+    placed.add((idx, data))
+    c.syncAllEntries()
+    let disk = readCtfsFromFile(path)
+    doAssert disk.isOk, disk.error
+    let onDisk = Ctfs(data: disk.get(), blockSize: 1024)
+    for (i, want) in placed:
+      doAssert onDisk.lookupDataBlock(root, i) == want,
+        "after placing the first index of level " & $level & ", index " &
+        $i & " resolves to block " & $onDisk.lookupDataBlock(root, i) &
+        " in the file, want " & $want
+  doAssert c.closeCtfs().isOk
+  try: removeFile(path) except OSError: discard
+  echo "PASS: test_a_chain_pointer_set_in_a_later_publication_is_published_at_every_level"
+
 proc test_a_publication_writes_each_block_once() {.raises: [].} =
   ## A publication hands every block written since the last one to the
   ## operating system once, each run of consecutive blocks in one write
@@ -278,5 +319,7 @@ when isMainModule:
   test_a_later_write_into_a_level_1_child_is_published()
   test_a_new_child_under_an_existing_level_2_block_is_published()
   test_a_level_2_chain_pointer_set_in_a_later_window_is_published()
+  test_a_level_3_chain_pointer_set_in_a_later_window_is_published()
+  test_a_chain_pointer_set_in_a_later_publication_is_published_at_every_level()
   test_a_publication_writes_each_block_once()
   test_replaying_the_write_tap_reproduces_the_file()
