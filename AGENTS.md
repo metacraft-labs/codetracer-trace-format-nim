@@ -79,7 +79,7 @@ shell if you want a shared cache instead.
 | `just test-flake-check-lint-hook` | Builds `checks.pre-commit-check`; its `lint` hook must pass in the sandbox |
 | `just test-dev-shell`       | Enters `nix develop` from a scratch git repository; nothing may be written there |
 | `just test-flake-oldest-nix` | Nix 2.28.5 reads `flake.lock` and locks a consumer of this checkout; no spectrum node in the lock |
-| `just test-checkout-template-auth` | CI checkout-template reconciliation admits only the job credential `setup-nix` exports |
+| `just test-checkout-template-auth` | CI checkout-template reconciliation admits only the job credential `setup-nix` exports, and runs every `git init` under the task's creation mask |
 
 `test-dev-shell`, `test-flake-check-lint-hook` and `test-flake-oldest-nix`
 drive Nix itself, so the `repro test` graph does not hold them;

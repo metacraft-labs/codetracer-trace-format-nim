@@ -184,9 +184,11 @@ test-flake-oldest-nix:
 
 # The inherited Git authentication guard of ci/reconcile-checkout-templates.py
 # admits exactly the job credential setup-nix exports and refuses every other
-# numbered configuration. Runs the real script end to end with real Git; CI
-# runs the same file in the "Reconcile authenticated inactive checkout
-# templates" step on Linux (`ci-reprobuild.yml`).
+# numbered configuration. Under the task masks 0022, 0066, 0077 and 0000 the
+# selected Git must install its samples with the modes that mask gives them,
+# and `--self-test` must probe all four. Runs the real script end to end with
+# real Git; CI runs the same file in the "Reconcile authenticated inactive
+# checkout templates" step on Linux (`ci-reprobuild.yml`).
 # ci-test-audit: covered-by ci-reprobuild.yml (the reconcile step runs ci/test-reconcile-checkout-templates.py directly)
 test-checkout-template-auth:
     python3 ci/test-reconcile-checkout-templates.py

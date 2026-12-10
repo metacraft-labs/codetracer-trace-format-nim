@@ -1,6 +1,7 @@
 """Reconcile genuine initialized inactive samples before guarded shell entry.
 
-Both Git constructors execute a real init probe. Unknown active hooks refuse;
+Both Git constructors execute a real init probe, and every init child runs
+under the captured task creation mask. Unknown active hooks refuse;
 source, index, HEAD, and effective configuration remain unchanged. Retained
 samples preserve their original inode, mode, and body. Configuration is held
 only in this process and never hashed or written to the public receipt.
@@ -28,13 +29,17 @@ def git_template_copy_mode(source_mode, process_umask):
     """
     return (0o777 if source_mode & 0o111 else 0o666) & ~process_umask & 0o777
 
+# The creation masks the self-test proves the prediction under: the hosted
+# runners' 0022 and 0002, the restrictive 0027, 0066 and 0077, and 0000.
+SELF_TEST_UMASKS = [0o000, 0o002, 0o022, 0o027, 0o066, 0o077]
+
 def self_test(executables):
     """Check git_template_copy_mode() against real `git init` copies.
 
     No mocks: each named Git initializes from a synthetic template directory
-    under several umasks, and every observed sample mode must equal the
-    prediction. Global/system configuration is excluded so an operator's
-    core.sharedRepository cannot change what is measured.
+    under every mask in SELF_TEST_UMASKS, and every observed sample mode must
+    equal the prediction. Global/system configuration is excluded so an
+    operator's core.sharedRepository cannot change what is measured.
     """
     env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
     for variable in ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_TEMPLATE_DIR',
@@ -50,7 +55,7 @@ def self_test(executables):
             sample.write_text(f'{source_mode:04o}\n')
             sample.chmod(source_mode)
         for executable in executables:
-            for process_umask in [0o002, 0o022, 0o027, 0o077]:
+            for process_umask in SELF_TEST_UMASKS:
                 probe = Path(directory) / f'probe-{checked}'
                 subprocess.run([executable, 'init', '--quiet', f'--template={templates}', str(probe)],
                                check=True, env=env, umask=process_umask)
@@ -62,7 +67,8 @@ def self_test(executables):
                         raise RuntimeError(f'{executable}: umask {process_umask:04o} copied {name} '
                                            f'as {observed:04o}, predicted {expected:04o}')
                 checked += 1
-    print(f'git template copy-mode self-test passed for {checked} init probes')
+    masks = ' '.join(f'{process_umask:04o}' for process_umask in SELF_TEST_UMASKS)
+    print(f'git template copy-mode self-test passed for {checked} init probes under umasks {masks}')
 
 if sys.argv[1:2] == ['--self-test']:
     self_test(sys.argv[2:] or ['git'])
@@ -71,6 +77,8 @@ if sys.argv[1:2] == ['--self-test']:
 parser = argparse.ArgumentParser()
 parser.add_argument('--root', required=True, type=Path)
 parser.add_argument('--initialized-git', required=True, type=Path)
+# The task's creation mask, which ci/capture-checkout-git-templates.sh records
+# with `umask` beside the initialized inventory it proves.
 parser.add_argument('--initialized-umask', required=True, type=lambda value: int(value, 8))
 parser.add_argument('--selected-git', required=True, type=Path)
 parser.add_argument('--receipt', required=True, type=Path)
@@ -273,21 +281,28 @@ worktree_before = worktree_inventory()
 def save():
     args.receipt.write_text(json.dumps(receipt, indent=2) + '\n')
 
+# Every actual init child (both constructors' probes and the selected
+# constructor's real init) gets the captured task mask explicitly. A fixed mask
+# would make the selected Git install samples whose modes this task's own init
+# does not produce (0755 rather than 0700 under 0077), and its probe would only
+# confirm that other mask.
+task_umask = args.initialized_umask
+
 save()
 try:
     initialized = []
-    for executable, constructor_umask in [(old_git, args.initialized_umask), (git, 0o022)]:
+    for executable in [old_git, git]:
         with tempfile.TemporaryDirectory(prefix='trace-git-template-probe-') as directory:
             probe = Path(directory) / 'probe'
             subprocess.run([str(executable), 'init', str(probe)], cwd=root, check=True,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=constructor_umask)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=task_umask)
             probe_payload = payload(samples(probe / '.git/hooks'))
             template_payload = payload(samples(Path(constructors[str(executable)]['templates']) / 'hooks'))
             # Keep exact source modes in constructors; predict the copy mode with
             # Git's own rule under the umask this probe ran with.
-            template_payload = {name: [git_template_copy_mode(mode, constructor_umask), sha] for name, (mode, sha) in template_payload.items()}
+            template_payload = {name: [git_template_copy_mode(mode, task_umask), sha] for name, (mode, sha) in template_payload.items()}
             if probe_payload != template_payload:
-                raise RuntimeError('Actual init differs from selected template supplier: ' + json.dumps({'git': str(executable), 'probeUmask': format(constructor_umask, '04o'), 'observed': probe_payload, 'expected': template_payload}, sort_keys=True))
+                raise RuntimeError('Actual init differs from selected template supplier: ' + json.dumps({'git': str(executable), 'probeUmask': format(task_umask, '04o'), 'observed': probe_payload, 'expected': template_payload}, sort_keys=True))
             initialized.append(probe_payload)
     if payload(before) != initialized[0]:
         raise RuntimeError('Initialized samples differ from their actual constructor')
@@ -318,7 +333,7 @@ try:
     if samples(retained) != before:
         raise RuntimeError('Retained sample identity/body changed')
     subprocess.run([str(git), 'init', str(root)], cwd=root, check=True,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o022)
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=task_umask)
     if not hooks_unchanged() or payload(samples(hooks)) != initialized[1]:
         raise RuntimeError('Selected constructor did not initialize its genuine templates')
     receipt['success'] = True
