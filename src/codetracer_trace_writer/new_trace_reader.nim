@@ -17,6 +17,7 @@ import ../codetracer_ctfs/base40
 import ./meta_dat
 import ./entry_identity
 import ./interning_table
+import ./path_hash
 import ./exec_stream
 import ./value_stream
 import ./call_stream
@@ -28,6 +29,8 @@ import ../codetracer_ctfs/compact
 
 # What `values` returns, and its type id, read from the value's CBOR.
 export value_stream.VariableValue, value_stream.typeId
+export path_hash.PathHash, path_hash.PathHashKindNone,
+       path_hash.PathHashKindXxh3x128
 
 const ctHasFilesystem* = defined(posix) or defined(windows)
   ## Whether the target this reader is being compiled for has an
@@ -135,6 +138,12 @@ type
     # one.  Collapsing them would attribute a native recorder's file to
     # a VM reload.
     pathVersionOrdinals: seq[uint64]
+    # `pathhash.dat` (`internal-files.md` §"`pathhash.dat` — source content
+    # hashes"): the member's bytes, one 17-byte record per path id, checked at
+    # open to hold exactly as many records as `paths.dat`. Empty, with
+    # `hasPathHashes` false, on a trace without the member.
+    pathHashBytes: seq[byte]
+    hasPathHashes: bool
     # Total number of entries sharing each id's payload.  `1` for every
     # id in a trace with no versioned paths.  Parallel to
     # `pathVersionOrdinals`.
@@ -768,6 +777,30 @@ proc openNewTraceFromImage(image: ContainerImage,
       reader.lineCountPayloads = parsed.get().payloads
       reader.lineCounts = parsed.get().counts
 
+  # `pathhash.dat`: optional, found by presence. When it is there it must hold
+  # one record per `paths.dat` id; a trace whose counts differ is refused
+  # rather than have a hash paired with the wrong path.
+  if hasInternalFile(reader.image.bytes, PathHashMember, maxEntries):
+    let phView = viewMember(reader.image, PathHashMember, blockSize, maxEntries)
+    if phView.isErr:
+      return err(PathHashMember & ": " & phView.unsafeError)
+    let phBytes = phView.get().contents()
+    if phBytes.isErr:
+      return err(PathHashMember & ": " & phBytes.unsafeError)
+    reader.pathHashBytes = phBytes.get()
+    let pathRecords = reader.pathReader.count()
+    if reader.pathHashBytes.len mod PathHashRecordSize != 0:
+      return err(PathHashMember & ": " & $reader.pathHashBytes.len &
+        " bytes is not a whole number of " & $PathHashRecordSize &
+        "-byte records")
+    let hashRecords = uint64(reader.pathHashBytes.len div PathHashRecordSize)
+    if hashRecords != pathRecords:
+      return err(PathHashMember & ": " & $hashRecords & " record(s) for " &
+        $pathRecords & " paths.dat record(s); the member must hold one " &
+        "record per path id, and a trace whose counts differ is refused " &
+        "rather than pair a hash with the wrong path")
+    reader.hasPathHashes = true
+
   # Alternate source views (spec §"Alternate Source Views
   # (Deminification Support)").  Found by the member's presence, not by
   # meta.dat bit 5: `meta.dat` is written at open, before a view is
@@ -1046,6 +1079,35 @@ proc columnAwarePathsSuspected*(r: NewTraceReader): bool =
 
 proc pathCount*(r: NewTraceReader): uint64 =
   r.pathReader.count()
+
+proc hasPathHashes*(r: NewTraceReader): bool =
+  ## Whether the trace carries `pathhash.dat`. A trace without it (one that
+  ## interns no path, or one written before the member existed) has no hash
+  ## for any path.
+  r.hasPathHashes
+
+proc pathHash*(r: NewTraceReader, id: uint64): Result[Option[PathHash], string] =
+  ## The `pathhash.dat` record of path ``id`` (`internal-files.md`
+  ## §"`pathhash.dat` — source content hashes"): ``none`` when the trace
+  ## carries no `pathhash.dat`, otherwise the record, whose ``kind`` is
+  ## ``PathHashKindNone`` when the writer could not read the path's content.
+  ## Neither ``none`` nor a ``kind = 0`` record matches any local file.
+  ##
+  ## An id past the last path, and a record of a kind this reader does not
+  ## know, are errors.
+  if not r.hasPathHashes:
+    if id >= r.pathReader.count():
+      return err(PathHashMember & "[" & $id & "]: out of range (" &
+        $r.pathReader.count() & " path(s))")
+    return ok(none(PathHash))
+  let count = uint64(r.pathHashBytes.len div PathHashRecordSize)
+  if id >= count:
+    return err(PathHashMember & "[" & $id & "]: out of range (" & $count &
+      " record(s))")
+  let rec = decodePathHash(r.pathHashBytes, int(id) * PathHashRecordSize)
+  if rec.isErr:
+    return err(PathHashMember & "[" & $id & "]: " & rec.unsafeError)
+  ok(some(rec.get()))
 
 # ---------------------------------------------------------------------------
 # Versioned paths (GDH-M1 — design §6.1 / §7.0)
