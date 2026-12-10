@@ -395,15 +395,56 @@ proc close*(cache: var PartialTraceCache): Result[void, string] =
   cache.flush()
 
 # --- Name-based classification -----------------------------------------------
+#
+# The reader tells the cache, by the name of the member a block belongs to,
+# whether to keep the block for good. Kept are the members every read needs
+# and that are small next to the trace, the ones worth fetching up front when
+# a remote trace is opened: `meta.dat`, the interning tables, the indices,
+# and the portable payload's binaries and debug symbols. The data streams are
+# what a reader pages through, so their blocks are the ones eviction
+# reclaims. A `.dat` suffix decides nothing on its own: an interning table's
+# data file and a data stream (`steps.dat`, `values.dat`, `calls.dat`,
+# `events.dat`) are both `.dat` members.
+
+const
+  OtherInterningTableMembers = [
+    "markers.dat", "markers.off", "srcviews.dat", "srcviews.off"]
+    ## The interning tables outside the four-table unit of
+    ## `InterningTableMembers` (`paths`, `funcs`, `types`, `varnames`): the
+    ## correlation-marker labels and the alternate source views. Each is a
+    ## Variable-Size Record Table, a `.dat` and an `.off` member
+    ## (`internal-files.md`, "Member Catalogue" and "Interning Tables").
+  DebugBinaryMember = "debug.dat"
+    ## The bundled debug binary: the recorded program's ELF with its
+    ## `.debug_*` sections.
+  BundledBinaryDir = "b/"
+  BundledDebugDir = "d/"
+    ## The portable payload's bundled files, one member per file: binaries
+    ## under `b/`, debug symbols under `d/`. A file is stored raw
+    ## (`b/NNNN`, `b/NNNN.bin`) or as a compressed pair (`b/NNNN.bzd` +
+    ## `b/NNNN.bzi`).
+  BundleFamilyMember = "bundle.rec"
+    ## The bundled-file family's record member, which carries the same
+    ## binaries and debug files in place of the per-file members above.
 
 proc isPermanentFileName*(name: string): bool =
-  ## Files that should be permanently cached (not evicted).
-  ## Includes offset indices, companion indices, metadata, and namespace files.
-  name.endsWith(".off") or     # offset indices
-  name.endsWith(".idx") or     # companion indices
-  name == "meta.dat" or        # metadata
-  name.endsWith(".tc") or      # namespace files
-  name.endsWith(".ns")         # namespace files
+  ## Files that should be permanently cached (not evicted): the offset
+  ## (`*.off`) and companion (`*.idx`) indices, `meta.dat`, both members of
+  ## every interning table, the bundled debug binary, the portable payload's
+  ## bundled binaries and debug symbols, and the namespace files (`*.tc`,
+  ## `*.ns`). Every other member -- the data streams among them -- is
+  ## evictable.
+  name.endsWith(".off") or               # offset indices
+  name.endsWith(".idx") or               # companion indices
+  name == "meta.dat" or                  # metadata
+  name in InterningTableMembers or       # interning tables
+  name in OtherInterningTableMembers or  # interning tables
+  name == DebugBinaryMember or           # debug symbols
+  name.startsWith(BundledBinaryDir) or   # bundled binaries
+  name.startsWith(BundledDebugDir) or    # bundled debug symbols
+  name == BundleFamilyMember or          # bundled binaries, debug symbols
+  name.endsWith(".tc") or                # namespace files
+  name.endsWith(".ns")                   # namespace files
 
 proc isEvictableFileName*(name: string): bool =
   ## Files that can be evicted from the cache when space is needed.
