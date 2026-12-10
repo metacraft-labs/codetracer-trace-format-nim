@@ -19,6 +19,12 @@
 #   2. `consumer_declared.repro.nim` declares what a recorder declares
 #      (`CtPrintToolSelectors`). `repro build` must compile ct-print, and the
 #      binary must run. Before the fix this failed at `zstd.h`.
+#      Ahead of the build it reads the ct-print edge's inputs from
+#      `repro graph` and checks that they name the module that constructs
+#      the edge (`build_writer_artifacts.nim`) and the canonical flag helper
+#      that module imports (`build_ffi_flags.nim`), so that a change to
+#      either invalidates the edge. The inspector edges used to name the
+#      module alone; only the library edges named the flag helper.
 #      It also reads the ct-print edge's argv from `repro graph` and checks
 #      that `--noNimblePath` precedes the dependency `--path:` entries, so
 #      the compile takes Nim packages only from `nimDependencyDirs`.
@@ -140,6 +146,23 @@ if [ "$status" -eq 0 ] || ! grep -qF "$expected" <<<"$refusal"; then
 fi
 
 grep -F "$expected" <<<"$refusal" | head -n 1
+echo "native-tool-contract: case 2: the ct-print edge declares build_writer_artifacts.nim and build_ffi_flags.nim"
+# Read from the graph alone, before anything is built. A relative input is
+# relative to the consumer's root, as `buildCtPrint`'s projectRoot is.
+graph="$(cd "$scratch/consumer" &&
+  "${stripped_env[@]}" "$repro_exe" graph default --view=actions \
+    --format=json)" || fail "repro graph of the declaring consumer failed"
+python3 -c '
+import json, os, sys
+consumer, producer = sys.argv[1], sys.argv[2]
+actions = {a["id"]: a for a in json.load(sys.stdin)["actions"]}
+inputs = actions["codetracer-trace-format-nim.ct-print.nim-c"]["inputs"]
+declared = {os.path.realpath(os.path.join(consumer, path)) for path in inputs}
+missing = [name for name in ("build_writer_artifacts.nim", "build_ffi_flags.nim")
+           if os.path.realpath(os.path.join(producer, name)) not in declared]
+assert not missing, ("undeclared", missing, "inputs", inputs)
+' "$scratch/consumer" "$producer" <<<"$graph" ||
+  fail "the ct-print edge does not declare build_writer_artifacts.nim and build_ffi_flags.nim as inputs"
 echo "native-tool-contract: case 2: a declaring consumer builds ct-print"
 (cd "$scratch/consumer" &&
   "${stripped_env[@]}" "$repro_exe" build --daemon=off --force-rebuild \

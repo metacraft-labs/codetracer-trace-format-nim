@@ -384,11 +384,15 @@ proc buildInspector(constructor, tool, source, actionId, projectRoot: string;
     inputArg("source", projectRoot / "src" / source,
              cpkPositional, 0)
   ])
+  # This module and the canonical flag helper it imports construct the edge,
+  # so both are inputs, as on the library edges. The inspector compile takes
+  # none of the FFI flags, but a change to either module must still reach it.
   result = recordToolInvocation(actionId, call,
     deps = combineActionDeps([], after),
     extraInputs = @[projectRoot / "src", projectRoot / "codetracer_trace_format.nimble",
       projectRoot / "nim.cfg", projectRoot / "config.nims",
-      projectRoot / "build_writer_artifacts.nim"] & nativeInputs & nimDependencyDirs,
+      projectRoot / "build_writer_artifacts.nim",
+      projectRoot / "build_ffi_flags.nim"] & nativeInputs & nimDependencyDirs,
     extraOutputs = @[output], dependencyPolicy = automaticMonitorPolicy())
   registerNativeTools(constructor, "CtPrintToolSelectors", result.id,
     CtPrintBackendSelectors, CtPrintZstdSelectors, compilerSdkRefs,
