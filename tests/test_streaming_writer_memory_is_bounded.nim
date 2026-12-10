@@ -20,7 +20,10 @@
 ## A bounded writer reads back from the file what it no longer holds, so the
 ## test also reads every member of the closed container back with the
 ## canonical reader and compares every byte: an evicted block that came back
-## wrong, or one that never reached the file, fails here.
+## wrong, or one that never reached the file, fails here. The second case
+## uses 1 KiB blocks so that one member crosses into a level-3 mapping
+## (127 + 127^2 data blocks are the first two levels), whose chain pointer
+## must reach the file like every other mapping word.
 
 import std/os
 import results
@@ -148,6 +151,21 @@ proc test_unpublished_writes_stay_bounded() =
     "-byte bound"
   echo "PASS: test_unpublished_writes_stay_bounded"
 
+proc test_level_three_mapping_reaches_the_file() =
+  ## One member past 127 + 127^2 blocks of 1 KiB: its mapping chain reaches a
+  ## third level, and the member must read back whole from the closed file.
+  let path = getTempDir() / "test_streaming_writer_level3.ct"
+  let n = ((127 + 127 * 127 + 300) * 1024) div EventSize
+  let r = writeAndMeasure(path, n, 1024'u32, 1)
+  checkReadBack(path, n, 1)
+  removeFile(path)
+  echo "  level 3: wrote ", r.written, " bytes, writer memory grew by ", r.growth
+  doAssert r.growth < Bound,
+    "writing " & $r.written & " bytes in 1 KiB blocks grew the writer's " &
+    "memory by " & $r.growth & " bytes, past the " & $Bound & "-byte bound"
+  echo "PASS: test_level_three_mapping_reaches_the_file"
+
 test_streaming_writer_memory_does_not_grow_with_the_container()
 test_unpublished_writes_stay_bounded()
+test_level_three_mapping_reaches_the_file()
 echo "ALL PASS: test_streaming_writer_memory_is_bounded"

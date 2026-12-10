@@ -587,6 +587,12 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
       let newBlock = c.allocBlock()
       c.zeroBlock(newBlock)
       c.writePtr(currentLevelBlock, usable, newBlock)
+      # The block that now holds the chain pointer must reach the file like
+      # every other mapping word. The root is flushed below; a level-k chain
+      # block (k >= 2) is flushed by nothing else, so without this a member
+      # that grows into level k + 1 lost its chain pointer on disk.
+      if c.streaming and currentLevelBlock != rootBlock:
+        c.flushBlock(currentLevelBlock)
       currentLevelBlock = newBlock
     else:
       currentLevelBlock = chainPtr
