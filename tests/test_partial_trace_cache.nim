@@ -74,11 +74,11 @@ proc test_ctp_presence_idx() {.raises: [].} =
 
   doAssert cache.presenceCount() == 4
 
-  # Serialize and verify sorted order.
+  # Serialize and verify sorted order: 16-byte (remote_block, slot) entries
+  # (`ctfs-container.md` §11, "Where a cached block lives").
   let idx = cache.serializePresenceIdx()
-  doAssert idx.len == 4 * 8, "expected 32 bytes, got " & $idx.len
+  doAssert idx.len == 4 * 16, "expected 64 bytes, got " & $idx.len
 
-  # Read back the u64s and verify sorted: [1, 3, 7, 10]
   let loaded = loadPresenceIdx(idx)
   doAssert loaded.len == 4
   doAssert 1'u64 in loaded
@@ -86,17 +86,18 @@ proc test_ctp_presence_idx() {.raises: [].} =
   doAssert 7'u64 in loaded
   doAssert 10'u64 in loaded
 
-  # Verify the raw bytes are sorted by reading sequentially.
-  proc readU64LE(data: openArray[byte], offset: int): uint64 =
-    for j in 0 ..< 8:
-      result = result or (uint64(data[offset + j]) shl (j * 8))
-
-  let v0 = readU64LE(idx, 0)
-  let v1 = readU64LE(idx, 8)
-  let v2 = readU64LE(idx, 16)
-  let v3 = readU64LE(idx, 24)
-  doAssert v0 == 1 and v1 == 3 and v2 == 7 and v3 == 10,
-    "presence index not sorted: " & $v0 & "," & $v1 & "," & $v2 & "," & $v3
+  # The entries are sorted by remote block, and each names the slot the block
+  # was written to: slots are taken in fetch order (3, 7, 1, 10).
+  let entries = loadPresenceEntries(idx)
+  doAssert entries.isOk, entries.error
+  doAssert entries.get() == @[(1'u64, 2'u64), (3'u64, 0'u64),
+                              (7'u64, 1'u64), (10'u64, 3'u64)],
+    "presence index: " & $entries.get()
+  let blocksDat = cache.serializeBlocksDat()
+  doAssert blocksDat.len == 4 * blockSize
+  for e in entries.get():
+    doAssert blocksDat[int(e.slot) * blockSize] == byte(e.remoteBlock),
+      "slot " & $e.slot & " does not hold block " & $e.remoteBlock
 
   echo "PASS: test_ctp_presence_idx"
 
