@@ -258,10 +258,12 @@ proc decodeBytes*(buf: openArray[byte], pos: var int): Result[seq[byte], string]
   let lenRes = decodeVarint(buf, pos)
   if lenRes.isErr:
     return err("failed to decode bytes length: " & lenRes.error)
-  let length = int(lenRes.get())
-  if pos + length > buf.len:
-    return err("bytes length exceeds buffer: need " & $length &
+  # Bounded while still a uint64: a hostile length (2^63, 2^64 - 1) must be
+  # refused, not converted to an int, which raises a RangeDefect.
+  if lenRes.get() > uint64(buf.len - pos):
+    return err("bytes length exceeds buffer: need " & $lenRes.get() &
       " have " & $(buf.len - pos))
+  let length = int(lenRes.get())
   var data = newSeq[byte](length)
   for i in 0 ..< length:
     data[i] = buf[pos + i]
@@ -279,14 +281,80 @@ proc decodeString*(buf: openArray[byte], pos: var int): Result[string, string] =
     s[i] = char(data[i])
   ok(s)
 
-proc decodeCompression(buf: openArray[byte],
-    pos: var int): Result[CompressionFlag, string] =
+# ---------------------------------------------------------------------------
+# Typed decoding of the responses a client reads
+# ---------------------------------------------------------------------------
+
+type
+  QueryDecodeErrorKind* = enum
+    qdeTruncated
+      ## The payload ends inside a field.
+    qdeLengthOutOfBounds
+      ## A length or count is larger than the bytes that remain can hold.
+    qdeTooLarge
+      ## A response is larger than the caller's limit (`unwrapResponse`).
+    qdeMalformed
+      ## Anything else: an unknown tag, flag or value, a varint that does
+      ## not fit 64 bits, invalid Zstd data.
+
+  QueryDecodeError* = object
+    kind*: QueryDecodeErrorKind
+    msg*: string
+
+proc `$`*(e: QueryDecodeError): string = $e.kind & ": " & e.msg
+
+template qerr(k: QueryDecodeErrorKind, m: string): untyped =
+  err(QueryDecodeError(kind: k, msg: m))
+
+proc readVarintQ(buf: openArray[byte], pos: var int,
+    what: string): Result[uint64, QueryDecodeError] =
+  let start = pos
+  let v = decodeVarint(buf, pos)
+  if v.isOk:
+    return ok(v.get())
+  pos = start
+  var i = start
+  while i < buf.len and (buf[i] and 0x80'u8) != 0:
+    inc i
+  # Ran out of bytes with the continuation bit still set: truncated.
+  let kind = if i >= buf.len: qdeTruncated else: qdeMalformed
+  qerr(kind, what & ": " & v.error)
+
+proc readLengthQ(buf: openArray[byte], pos: var int, what: string,
+    minItemBytes = 1): Result[int, QueryDecodeError] =
+  ## A length or count read off the wire, bounded against the bytes that
+  ## remain (each item taking at least ``minItemBytes``) while still a
+  ## uint64, so that no hostile value reaches an ``int`` conversion, an
+  ## allocation or a slice.
+  let n = ? readVarintQ(buf, pos, what)
+  if n > uint64(buf.len - pos) div uint64(minItemBytes):
+    return qerr(qdeLengthOutOfBounds, what & " " & $n & " exceeds the " &
+      $(buf.len - pos) & " bytes that remain")
+  ok(int(n))
+
+proc readBytesQ(buf: openArray[byte], pos: var int,
+    what: string): Result[seq[byte], QueryDecodeError] =
+  let n = ? readLengthQ(buf, pos, what & " length")
+  result = ok(@(buf.toOpenArray(pos, pos + n - 1)))
+  pos += n
+
+proc readStringQ(buf: openArray[byte], pos: var int,
+    what: string): Result[string, QueryDecodeError] =
+  let n = ? readLengthQ(buf, pos, what & " length")
+  var s = newString(n)
+  for i in 0 ..< n:
+    s[i] = char(buf[pos + i])
+  pos += n
+  ok(s)
+
+proc readCompressionQ(buf: openArray[byte],
+    pos: var int): Result[CompressionFlag, QueryDecodeError] =
   ## An ``AuthResult`` compression: a varint, 0 or 1.
-  let v = ? decodeVarint(buf, pos)
+  let v = ? readVarintQ(buf, pos, "auth compression")
   case v
   of 0: ok(cfNone)
   of 1: ok(cfZstd)
-  else: err("unknown compression: " & $v)
+  else: qerr(qdeMalformed, "auth compression: unknown value " & $v)
 
 # ---------------------------------------------------------------------------
 # Frame encoding/decoding
@@ -475,27 +543,33 @@ proc encodeAuthResult*(status: uint64, message: string, version: uint64,
 proc encodeAuthResponse*(a: AuthResponse): seq[byte] =
   encodeAuthResult(a.status, a.message, a.version, a.compression)
 
-proc decodeAuthResponse*(buf: openArray[byte], pos: var int): Result[AuthResponse, string] =
+proc decodeAuthResponse*(buf: openArray[byte],
+    pos: var int): Result[AuthResponse, QueryDecodeError] =
   ## Decode an auth response body (after the type byte has been consumed).
-  let statusRes = decodeVarint(buf, pos)
-  if statusRes.isErr: return err("auth status: " & statusRes.error)
-  let msgRes = decodeString(buf, pos)
-  if msgRes.isErr: return err("auth message: " & msgRes.error)
-  let versionRes = decodeVarint(buf, pos)
-  if versionRes.isErr: return err("auth version: " & versionRes.error)
-  let compRes = decodeCompression(buf, pos)
-  if compRes.isErr: return err("auth compression: " & compRes.error)
-  if statusRes.get() != AuthStatusOk and compRes.get() != cfNone:
-    return err("auth compression: an AuthResult with status " &
-      $statusRes.get() & " selects a compression")
-  ok(AuthResponse(status: statusRes.get(), message: msgRes.get(),
-    version: versionRes.get(), compression: compRes.get()))
+  let status = ? readVarintQ(buf, pos, "auth status")
+  let message = ? readStringQ(buf, pos, "auth message")
+  let version = ? readVarintQ(buf, pos, "auth version")
+  let compression = ? readCompressionQ(buf, pos)
+  if status != AuthStatusOk and compression != cfNone:
+    return qerr(qdeMalformed, "auth compression: an AuthResult with status " &
+      $status & " selects a compression")
+  ok(AuthResponse(status: status, message: message, version: version,
+    compression: compression))
 
-proc checkAuthResult*(offered: uint64,
+proc checkAuthResult*(offeredVersion, offeredCompression: uint64,
     a: AuthResponse): Result[void, string] =
-  ## The client's check of an ``AuthResult`` against the compressions it
-  ## offered: the server never selects one the client did not offer.
-  if a.compression == cfZstd and (offered and CompressionZstdBit) == 0:
+  ## The client's check of an accepted ``AuthResult`` against its own
+  ## Authenticate: the connection's version is never above the highest the
+  ## client offered, and the compression is never one it did not offer. An
+  ## error result is not checked: it carries the server's own highest
+  ## version.
+  if a.status != AuthStatusOk:
+    return ok()
+  if a.version > offeredVersion:
+    return err("server chose protocol version " & $a.version &
+      ", above the client's highest, " & $offeredVersion)
+  if a.compression == cfZstd and (offeredCompression and
+      CompressionZstdBit) == 0:
     return err("server selected Zstd, which the client did not offer")
   ok()
 
@@ -531,9 +605,13 @@ const
   ZstdErrorDstSizeTooSmall = cint(70)
     ## ``ZSTD_error_dstSize_tooSmall``, a stable value of ``zstd_errors.h``.
 
-  MaxUnwrappedResponseBytes* = int(high(uint32))
-    ## The largest response a frame can carry uncompressed (its length is a
-    ## ``u32``), and so the default ceiling on an unwrapped Zstd response.
+  DefaultMaxResponseBytes* = 64 * 1024 * 1024
+    ## The default ceiling on a decompressed response (`unwrapResponse`):
+    ## 64 MiB, far above any metadata, step, value or call result, and room
+    ## for a 16 384-block ``RangeData`` of 4 KiB blocks. A client that asks
+    ## for larger ranges passes its own ``maxBytes``. It bounds what one
+    ## frame can make the client allocate: Zstd frame headers declare their
+    ## content size, and that declaration is the sender's to choose.
 
 proc wrapResponse*(payload: openArray[byte], session: CompressionFlag,
     compress = true): Result[seq[byte], string] =
@@ -563,43 +641,47 @@ proc wrapResponse*(payload: openArray[byte], session: CompressionFlag,
     ok(dst)
 
 proc unwrapResponse*(payload: openArray[byte], session: CompressionFlag,
-    maxBytes: int = MaxUnwrappedResponseBytes): Result[seq[byte], string] =
+    maxBytes: int = DefaultMaxResponseBytes):
+    Result[seq[byte], QueryDecodeError] =
   ## Inverse of `wrapResponse`: the response (message type and fields).
   ##
   ## Under a Zstd session the first byte is the flag; any flag but ``0x00``
-  ## and ``0x01`` is refused. A ``0x01`` body is Zstd data that must
-  ## decompress, whole, to at most ``maxBytes``; a frame need not record its
-  ## content size.
+  ## and ``0x01`` is refused. A ``0x01`` body is Zstd data (one frame or
+  ## several, skippable frames included, with or without a recorded content
+  ## size) that must decompress to at most ``maxBytes``: a declared size
+  ## above it is refused before anything is allocated (`qdeTooLarge`), and no
+  ## buffer larger than ``maxBytes`` is ever allocated.
   case session
   of cfNone:
     return ok(@payload)
   of cfZstd:
     discard
   if payload.len == 0:
-    return err("response has no compression flag")
+    return qerr(qdeTruncated, "response has no compression flag")
   case payload[0]
   of 0x00:
     return ok(@(payload.toOpenArray(1, payload.len - 1)))
   of 0x01:
     discard
   else:
-    return err("unknown compression flag: 0x" & $int(payload[0]))
+    return qerr(qdeMalformed,
+      "unknown compression flag: 0x" & $int(payload[0]))
   if payload.len == 1:
-    return err("Zstd response has no data")
+    return qerr(qdeTruncated, "Zstd response has no data")
   let src = unsafeAddr payload[1]
   let srcLen = csize_t(payload.len - 1)
   let size = ZSTD_getFrameContentSize(src, srcLen)
   if size == ZSTD_CONTENTSIZE_ERROR:
-    return err("response is not Zstd data")
+    return qerr(qdeMalformed, "response is not Zstd data")
   var capacity: int
   var exact = false
   if size != ZSTD_CONTENTSIZE_UNKNOWN:
     if size > culonglong(maxBytes):
-      return err("Zstd response of " & $uint64(size) &
-        " bytes exceeds the limit of " & $maxBytes)
+      return qerr(qdeTooLarge, "Zstd response declares " & $uint64(size) &
+        " bytes, above the limit of " & $maxBytes)
     capacity = int(size)
-    # Exact only when the data is a single frame; concatenated frames
-    # grow below like an unknown size.
+    # Exact only when the data is a single frame; concatenated frames (and a
+    # skippable frame, whose content size reads as 0) grow below.
     let frameLen = ZSTD_findFrameCompressedSize(src, srcLen)
     exact = ZSTD_isError(frameLen) == 0 and frameLen == srcLen
   else:
@@ -611,11 +693,17 @@ proc unwrapResponse*(payload: openArray[byte], session: CompressionFlag,
       dst.setLen(int(n))
       return ok(dst)
     if ZSTD_getErrorCode(n) != ZstdErrorDstSizeTooSmall or exact:
-      return err("zstd decompress failed: " & $ZSTD_getErrorName(n))
+      return qerr(qdeMalformed, "zstd decompress failed: " &
+        $ZSTD_getErrorName(n))
     if capacity >= maxBytes:
-      return err("Zstd response exceeds the limit of " & $maxBytes &
-        " bytes")
-    capacity = if capacity > maxBytes div 2: maxBytes else: capacity * 2
+      return qerr(qdeTooLarge, "Zstd response exceeds the limit of " &
+        $maxBytes & " bytes")
+    # Grow with a floor, so that a capacity of 0 (a declared size of 0
+    # followed by more data) still grows; capped at maxBytes, so the loop
+    # ends there.
+    capacity =
+      if capacity > maxBytes div 2: maxBytes
+      else: min(maxBytes, max(2 * capacity, 4096))
 
 # ---------------------------------------------------------------------------
 # MetadataResult / StepResult
@@ -626,15 +714,13 @@ proc encodeStringList(items: openArray[string], buf: var seq[byte]) =
   for it in items:
     encodeString(it, buf)
 
-proc decodeStringList(buf: openArray[byte],
-    pos: var int): Result[seq[string], string] =
-  let n = ? decodeVarint(buf, pos)
+proc readStringListQ(buf: openArray[byte], pos: var int,
+    what: string): Result[seq[string], QueryDecodeError] =
   # Every string takes at least its one-byte length.
-  if n > uint64(buf.len - pos):
-    return err("list of " & $n & " strings exceeds buffer")
-  var items = newSeqOfCap[string](int(n))
-  for _ in 0'u64 ..< n:
-    items.add(? decodeString(buf, pos))
+  let n = ? readLengthQ(buf, pos, what & " count")
+  var items = newSeqOfCap[string](n)
+  for _ in 0 ..< n:
+    items.add(? readStringQ(buf, pos, what))
   ok(items)
 
 proc encodeMetadataResult*(m: MetadataResponse): seq[byte] =
@@ -653,20 +739,16 @@ proc encodeMetadataResult*(m: MetadataResponse): seq[byte] =
   result = buf
 
 proc decodeMetadataResponse*(buf: openArray[byte],
-    pos: var int): Result[MetadataResponse, string] =
+    pos: var int): Result[MetadataResponse, QueryDecodeError] =
   ## Decode a metadata result body (after the type byte has been consumed).
   var m: MetadataResponse
-  template field(dest, call, what: untyped) =
-    let r = call
-    if r.isErr: return err("metadata " & what & ": " & r.error)
-    dest = r.get()
-  field(m.program, decodeString(buf, pos), "program")
-  field(m.workdir, decodeString(buf, pos), "workdir")
-  field(m.args, decodeStringList(buf, pos), "args")
-  field(m.paths, decodeStringList(buf, pos), "paths")
-  field(m.execRecords, decodeVarint(buf, pos), "exec_records")
-  field(m.totalSteps, decodeVarint(buf, pos), "total_steps")
-  field(m.recorderId, decodeString(buf, pos), "recorder_id")
+  m.program = ? readStringQ(buf, pos, "metadata program")
+  m.workdir = ? readStringQ(buf, pos, "metadata workdir")
+  m.args = ? readStringListQ(buf, pos, "metadata args")
+  m.paths = ? readStringListQ(buf, pos, "metadata paths")
+  m.execRecords = ? readVarintQ(buf, pos, "metadata exec_records")
+  m.totalSteps = ? readVarintQ(buf, pos, "metadata total_steps")
+  m.recorderId = ? readStringQ(buf, pos, "metadata recorder_id")
   ok(m)
 
 const StepEventKindTags: array[StepEventKind, byte] = [
@@ -712,44 +794,62 @@ proc encodeStepResult*(s: StepResponse): Result[seq[byte], string] =
     return err("no StepResult form for a " & $s.eventKind & " record")
   ok(buf)
 
+proc decodeStepFieldsQ(buf: openArray[byte], pos: var int,
+    kind: StepEventKind): Result[StepEvent, QueryDecodeError] =
+  ## The fields of a ``Raise``, ``Catch`` or ``SourceReload`` record, laid
+  ## out as ``steps.dat`` encodes them after the tag (`encodeStepEvent`).
+  ## Every length and count is bounded by `readLengthQ`.
+  case kind
+  of sekRaise:
+    let typeId = ? readVarintQ(buf, pos, "raise exception type id")
+    let msg = ? readBytesQ(buf, pos, "raise message")
+    ok(StepEvent(kind: sekRaise, exceptionTypeId: typeId, message: msg))
+  of sekCatch:
+    let typeId = ? readVarintQ(buf, pos, "catch exception type id")
+    ok(StepEvent(kind: sekCatch, catchExceptionTypeId: typeId))
+  of sekSourceReload:
+    let ordinal = ? readVarintQ(buf, pos, "source reload ordinal")
+    # A change is three varints, at least three bytes.
+    let count = ? readLengthQ(buf, pos, "source reload change count",
+      minItemBytes = 3)
+    var changed = newSeq[SourceReloadChange](count)
+    for i in 0 ..< count:
+      changed[i].oldPathId = ? readVarintQ(buf, pos, "source reload old id")
+      changed[i].newPathId = ? readVarintQ(buf, pos, "source reload new id")
+      changed[i].generation = ? readVarintQ(buf, pos,
+        "source reload generation")
+    let inFlight = ? readVarintQ(buf, pos, "source reload in-flight frames")
+    ok(StepEvent(kind: sekSourceReload, reloadOrdinal: ordinal,
+      changed: changed, inFlightFrames: inFlight))
+  else:
+    qerr(qdeMalformed, "no StepResult fields for a " & $kind & " record")
+
 proc decodeStepResponse*(buf: openArray[byte],
-    pos: var int): Result[StepResponse, string] =
+    pos: var int): Result[StepResponse, QueryDecodeError] =
   ## Decode a step result body (after the type byte has been consumed).
-  let idx = decodeVarint(buf, pos)
-  if idx.isErr: return err("step step_index: " & idx.error)
-  let tag = decodeVarint(buf, pos)
-  if tag.isErr: return err("step event_kind: " & tag.error)
+  let idx = ? readVarintQ(buf, pos, "step step_index")
+  let tag = ? readVarintQ(buf, pos, "step event_kind")
   var kind: StepEventKind
   var found = false
   for k in StepEventKind:
-    if uint64(StepEventKindTags[k]) == tag.get():
+    if uint64(StepEventKindTags[k]) == tag:
       kind = k
       found = true
   if not found:
-    return err("step event_kind: unknown exec record tag " & $tag.get())
-  let tid = decodeVarint(buf, pos)
-  if tid.isErr: return err("step thread_id: " & tid.error)
-  var s = StepResponse(stepIndex: idx.get(), eventKind: kind,
-    threadId: tid.get())
+    return qerr(qdeMalformed, "step event_kind: unknown exec record tag " &
+      $tag)
+  let tid = ? readVarintQ(buf, pos, "step thread_id")
+  var s = StepResponse(stepIndex: idx, eventKind: kind, threadId: tid)
   if kind in PositionKinds:
-    let gpi = decodeVarint(buf, pos)
-    if gpi.isErr: return err("step global_position_index: " & gpi.error)
-    s.globalPositionIndex = gpi.get()
+    s.globalPositionIndex = ? readVarintQ(buf, pos,
+      "step global_position_index")
   elif kind in ThreadKinds:
     discard
   elif kind in FieldKinds:
-    # The fields are the record as steps.dat holds it, minus its tag.
-    var rec = newSeqOfCap[byte](1 + buf.len - pos)
-    rec.add(StepEventKindTags[kind])
-    rec.add(buf.toOpenArray(pos, buf.len - 1))
-    var recPos = 0
-    let ev = decodeStepEvent(rec, recPos, allowSourceReload = true)
-    if ev.isErr: return err("step " & $kind & " fields: " & ev.error)
-    s.fields = ev.get()
-    pos += recPos - 1
+    s.fields = ? decodeStepFieldsQ(buf, pos, kind)
   else:
-    return err("step event_kind: no StepResult form for a " & $kind &
-      " record")
+    return qerr(qdeMalformed, "step event_kind: no StepResult form for a " &
+      $kind & " record")
   ok(s)
 
 proc stepResultFor*(r: var ExecStreamReader, stepIndex: uint64,
