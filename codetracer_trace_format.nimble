@@ -119,6 +119,8 @@ task test, "Run all tests":
   # only what §6 lets them; closed-container appends; data before index;
   # salvage of an abandoned page.
   exec "nim c -r -d:release -p:src tests/test_root_region_pointer_refused.nim"
+  # A member declaring more bytes than the image holds is refused, not converted.
+  exec "nim c -r -d:release -p:src tests/test_member_size_past_image_refused.nim"
   exec "nim c -r -d:release -p:src tests/test_block_caches.nim"
   exec "nim c -r -d:release -p:src tests/test_follower_attaches.nim"
   exec "nim c -r -d:release -d:ctfsAppendFaultInjection -p:src tests/test_container_append_batch_refusal.nim"
