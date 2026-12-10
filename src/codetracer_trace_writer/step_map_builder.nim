@@ -53,6 +53,7 @@
 import std/[tables, algorithm]
 import results
 import ../codetracer_ctfs/zstd_bindings
+import ../codetracer_ctfs/frame_limit
 import ../codetracer_ctfs/container
 import ../codetracer_ctfs/compact
 import ../codetracer_ctfs/types
@@ -353,7 +354,8 @@ proc inflateChunk(r: StepMapReader, c: int,
   let size = ZSTD_getFrameContentSize(src, srcLen)
   if size == ZSTD_CONTENTSIZE_UNKNOWN or size == ZSTD_CONTENTSIZE_ERROR:
     return err("step-map.ns: chunk " & $c & " frame does not declare its size")
-  raw.setLenUninit(int(size))  # every byte is written by the inflate
+  raw.setLenUninit(? checkFrameContentSize(uint64(size),
+    "step-map.ns: chunk " & $c))  # every byte is written by the inflate
   let got = zstdDecompressShared(if raw.len > 0: addr raw[0] else: nil,
     csize_t(raw.len), src, srcLen)
   if ZSTD_isError(got) != 0:

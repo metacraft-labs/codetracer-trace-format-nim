@@ -78,6 +78,7 @@ import codetracer_ctfs/container
 import codetracer_ctfs/compact
 import codetracer_ctfs/types
 import codetracer_ctfs/zstd_bindings
+import codetracer_ctfs/frame_limit
 import codetracer_trace_writer/meta_dat
 import codetracer_trace_writer/interning_table
 import codetracer_trace_writer/streamed_json
@@ -330,7 +331,8 @@ proc decompressZstdFrame(raw: openArray[byte]): Result[seq[byte], string] =
       dstSize = int(frameSize) * 16
       if dstSize < 4096: dstSize = 4096
     else:
-      dstSize = int(cs)
+      dstSize = ? checkFrameContentSize(uint64(cs),
+        "zstd: the frame at offset " & $pos)
     var dst = newSeq[byte](dstSize)
     if dstSize > 0:
       let n = ZSTD_decompress(addr dst[0], csize_t(dstSize),

@@ -48,6 +48,7 @@ import ./keyed_store
 import ./live_reader
 import ./b1
 import ./zstd_bindings
+import ./frame_limit
 
 export b1
 
@@ -334,7 +335,8 @@ proc frameBytes(ps: var PageStoreReader, r: var LiveReader,
       uint64(declared) != want:
     return err("cppages.hzd: frame " & $i & " declares " & $uint64(declared) &
       " bytes, and its cppages.hzi step is " & $want)
-  var outp = newSeq[byte](int(want))
+  let size = ? checkFrameContentSize(want, "cppages.hzd: frame " & $i)
+  var outp = newSeq[byte](size)
   let n = ZSTD_decompress(addr outp[0], csize_t(want), addr z[0], csize_t(z.len))
   if ZSTD_isError(n) != 0 or uint64(n) != want:
     return err("cppages.hzd: frame " & $i & " inflates to " & $n &

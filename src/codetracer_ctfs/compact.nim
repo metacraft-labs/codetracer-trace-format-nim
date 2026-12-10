@@ -45,6 +45,7 @@ import ./types
 import ./base40
 import ./container
 import ./zstd_bindings
+import ./frame_limit
 
 export results
 export container.CompactDirEntry, container.CompactDirectory,
@@ -270,14 +271,18 @@ proc collectFullProfileMembers*(full: openArray[byte]):
 proc appendFrameContent*(frame: openArray[byte], what: string,
     output: var seq[byte]): Result[void, string] =
   ## Append the content of the one zstd frame `frame` to `output`. The frame
-  ## must declare its content size, as every frame this format writes does.
+  ## must declare its content size, as every frame this format writes does,
+  ## and declare no more than `MaxFrameContentSize` (`frame_limit.nim`).
   if frame.len == 0:
     return err(what & ": an empty frame")
-  let size = ZSTD_getFrameContentSize(unsafeAddr frame[0], csize_t(frame.len))
-  if size == ZSTD_CONTENTSIZE_UNKNOWN or size == ZSTD_CONTENTSIZE_ERROR:
+  let declared = ZSTD_getFrameContentSize(unsafeAddr frame[0],
+    csize_t(frame.len))
+  if declared == ZSTD_CONTENTSIZE_UNKNOWN or
+      declared == ZSTD_CONTENTSIZE_ERROR:
     return err(what & ": the frame does not declare its content size")
+  let size = ? checkFrameContentSize(uint64(declared), what)
   let start = output.len
-  output.setLenUninit(start + int(size))
+  output.setLenUninit(start + size)
   if size > 0:
     let got = zstdDecompressShared(addr output[start], csize_t(size),
       unsafeAddr frame[0], csize_t(frame.len))

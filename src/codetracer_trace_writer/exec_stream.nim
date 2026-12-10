@@ -45,6 +45,7 @@ import ../codetracer_ctfs/types
 import ../codetracer_ctfs/container
 import ../codetracer_ctfs/streaming
 import ../codetracer_ctfs/zstd_bindings
+import ../codetracer_ctfs/frame_limit
 import ../codetracer_ctfs/chunk_cache
 import ../codetracer_ctfs/member_view
 import ./record_chunk
@@ -371,9 +372,11 @@ proc decodeSpecChunkRecordCount(compressed: openArray[byte],
     unsafeAddr compressed[0], csize_t(compressed.len))
   if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
     return err("cannot determine decompressed size for last step chunk")
-  var raw = newSeqUninit[byte](int(frameSize))  # written by the inflate
+  let size = ? checkFrameContentSize(uint64(frameSize),
+    "steps.dat: the last chunk")
+  var raw = newSeqUninit[byte](size)  # written by the inflate
   let decompSize = zstdDecompressShared(
-    if raw.len > 0: addr raw[0] else: nil, csize_t(frameSize),
+    if raw.len > 0: addr raw[0] else: nil, csize_t(size),
     unsafeAddr compressed[0], csize_t(compressed.len))
   if ZSTD_isError(decompSize) != 0:
     return err("zstd decompress failed for last step chunk: " &
@@ -617,11 +620,13 @@ proc chunkSlot(r: var ExecStreamReader,
     # Guard it explicitly: cache slots start empty, so taking `addr data[0]`
     # below would index past the end.
     return err("chunk " & $chunkIdx & " decompresses to zero bytes")
+  let size = ? checkFrameContentSize(uint64(frameSize),
+    "steps.dat: chunk " & $chunkIdx)
 
   let slot = r.cache.acquire()
-  r.cache.prepare(slot, int(frameSize))
+  r.cache.prepare(slot, size)
   let decompSize = zstdDecompressShared(
-    addr r.cache.data(slot)[0], csize_t(frameSize),
+    addr r.cache.data(slot)[0], csize_t(size),
     frame, csize_t(compressedLen))
 
   if ZSTD_isError(decompSize) != 0:

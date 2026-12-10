@@ -361,6 +361,10 @@ task test, "Run all tests":
   # step-map.ns version 2: the specified bytes, 64 KiB chunking, line 0 keyed
   # as line 1, and the reader's refusals.
   exec "nim c -r -d:release -p:src tests/test_step_map_v2.nim"
+  # Every zstd frame a reader inflates out of a container has its declared
+  # content size checked against the limit the reader states before a buffer
+  # is sized from it; a frame that declares more is refused by name.
+  exec "nim c -r -d:release -p:src -p:tests tests/test_frame_content_limit.nim"
   exec "nim c -r -p:src tests/test_partial_trace_cache.nim"
   # A file-backed cache writes a .ctp whose blocks.dat slots and
   # (remote_block, slot) presence.idx another reader can use.

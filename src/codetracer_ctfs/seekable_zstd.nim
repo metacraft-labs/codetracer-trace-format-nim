@@ -14,6 +14,7 @@ import stew/endians2
 import results
 
 import ./zstd_bindings
+import ./frame_limit
 
 export results
 
@@ -534,7 +535,8 @@ proc decompressFrame*(dec: SeekableZstdDecoder, frameIndex: int): Result[seq[byt
   let entry = dec.seekTable.entries[frameIndex]
   let compOffset = int(dec.frameOffsets[frameIndex])
   let compSize = int(entry.compressedSize)
-  let decompSize = int(entry.decompressedSize)
+  let decompSize = ? checkFrameContentSize(uint64(entry.decompressedSize),
+    "seekable zstd: frame " & $frameIndex)
 
   if decompSize == 0:
     return ok(newSeq[byte](0))
@@ -577,7 +579,8 @@ proc decompressAllInto*(dec: SeekableZstdDecoder, output: ptr byte, outputLen: i
     let entry = dec.seekTable.entries[i]
     let compOffset = int(dec.frameOffsets[i])
     let compSize = int(entry.compressedSize)
-    let decompSize = int(entry.decompressedSize)
+    let decompSize = ? checkFrameContentSize(uint64(entry.decompressedSize),
+      "seekable zstd: frame " & $i)
 
     if decompSize == 0:
       continue
@@ -602,15 +605,40 @@ proc decompressAllInto*(dec: SeekableZstdDecoder, output: ptr byte, outputLen: i
 proc decompressAll*(dec: SeekableZstdDecoder): Result[seq[byte], string] =
   ## Decompress all frames and return the result.
   ## For zero-copy into a pre-allocated buffer, use decompressAllInto.
-  let totalDecomp = int(dec.totalDecompressedSizeFast())
-  if totalDecomp == 0:
-    return ok(newSeq[byte](0))
+  ##
+  ## Every frame's seek-table size is checked against the frame content
+  ## limit (`frame_limit.nim`) before anything is allocated, and the output
+  ## then grows frame by frame, each frame only after the ones before it
+  ## decoded to their sizes: the total the table declares is never allocated
+  ## on the table's word, so a table of many small frames that each claim
+  ## the limit costs at most one frame's worth before it is refused.
+  let numFrames = dec.seekTable.entries.len
+  for i in 0 ..< numFrames:
+    discard ? checkFrameContentSize(
+      uint64(dec.seekTable.entries[i].decompressedSize),
+      "seekable zstd: frame " & $i)
 
-  var output = newSeq[byte](totalDecomp)
+  var output: seq[byte]
+  for i in 0 ..< numFrames:
+    let entry = dec.seekTable.entries[i]
+    let decompSize = int(entry.decompressedSize)
+    if decompSize == 0:
+      continue
+    let pos = output.len
+    output.setLen(pos + decompSize)
+    let actualSize = ZSTD_decompressDCtx(
+      dec.dctx,
+      addr output[pos], csize_t(decompSize),
+      unsafeAddr dec.data[int(dec.frameOffsets[i])],
+      csize_t(entry.compressedSize),
+    )
 
-  let res = dec.decompressAllInto(addr output[0], totalDecomp)
-  if res.isErr:
-    return err(res.error)
+    if ZSTD_isError(actualSize) != 0:
+      let errName = ZSTD_getErrorName(actualSize)
+      return err("zstd decompression error: " & $errName)
+
+    if int(actualSize) != decompSize:
+      return err("decompressed size mismatch: expected " & $decompSize & " got " & $actualSize)
 
   ok(move output)
 

@@ -20,6 +20,7 @@ when defined(nimPreviewSlimSystem):
 
 import results
 import ../codetracer_ctfs/zstd_bindings
+import ../codetracer_ctfs/frame_limit
 import ./varint
 import ../codetracer_ctfs/member_view
 import ../codetracer_ctfs/types  # setLenUninit fallback for refc/--mm:none builds
@@ -75,7 +76,9 @@ proc load*(c: var RecordChunk, index: int, frame: openArray[byte],
     let size = ZSTD_getFrameContentSize(unsafeAddr frame[0], csize_t(frame.len))
     if size == ZSTD_CONTENTSIZE_UNKNOWN or size == ZSTD_CONTENTSIZE_ERROR:
       return err("cannot determine decompressed size for " & what & " chunk")
-    c.raw.setLenUninit(int(size))  # every byte is written by the inflate
+    let n = ? checkFrameContentSize(uint64(size),
+      what & " chunk " & $index)
+    c.raw.setLenUninit(n)  # every byte is written by the inflate
     if size > 0:
       let got = zstdDecompressShared(addr c.raw[0], csize_t(size),
         unsafeAddr frame[0], csize_t(frame.len))

@@ -1,0 +1,620 @@
+## Every zstd frame this library inflates out of a container has its declared
+## content size checked against the limit the reader states, before a buffer
+## is sized from it (codetracer-trace-format-spec `internal-files.md`
+## §"Chunking and compression of the runtime streams": "a frame that declares
+## more is refused by name as a resource error, never decompressed into memory
+## the declaration chose").
+##
+## The containers are real ones, written by this library's own writers, with
+## one frame replaced by an eighteen-byte frame that declares 64 GiB of
+## content (`frameDeclaring`). Each is refused, and the refusal names the
+## declared size and the limit (`ctfs-container.md` §1c); the process's peak
+## resident memory stays under 64 MiB throughout. Before the limit, the
+## reader sized its buffer from the declaration and allocated what the frame
+## said it held. Control: each container a case damages is first read whole,
+## unchanged.
+##
+## **The decode sites are a two-sided set** (`DecodeSites`). The routines of
+## `src/` that call a zstd decode primitive or read a frame's declared size
+## are found by reading the sources, and must be exactly the listed ones: a
+## new decode site fails here until it is listed (and given a case below), and
+## a listed routine that no longer decodes fails too. Each listed routine must
+## call `checkFrameContentSize`, and each has a case that drives a frame over
+## the limit through it.
+##
+## **A case first offers its site a frame one byte over the limit**, which a
+## site without the check allocates harmlessly (a gibibyte, untouched or
+## zeroed); only a site that refuses that frame by name is then given the
+## 64 GiB one. A regression therefore fails here on the small frame, rather
+## than allocating 64 GiB on the machine that runs the test.
+
+import std/[os, osproc, strutils, sets, algorithm]
+import results
+import codetracer_trace_types
+import codetracer_ctfs/[types, container, compact, frame_limit,
+  chunked_compressed_table, seekable_zstd, live_reader, page_store]
+import codetracer_trace_writer/[multi_stream_writer, new_trace_reader,
+  call_stream, value_stream,
+  step_map_builder, span_stream, compact_profile]
+import native_decoder
+import ct_print_binary
+
+when defined(windows):
+  import std/winlean
+else:
+  import std/posix
+
+const
+  Declared = 64'u64 shl 30
+    ## The content the damaged frames declare: 64 GiB.
+  OneOver = MaxFrameContentSize + 1
+    ## One byte over the limit: what a case offers its site first.
+  RssBound = 64'i64 * 1024 * 1024
+  SmallBlocks = 1024'u32
+    ## The block size the damaged containers are rebuilt with, the smallest
+    ## `ctfs-container.md` §1 allows: it is what keeps them a few kilobytes.
+  FewKilobytes = 8192
+  SrcDir = currentSourcePath().parentDir.parentDir / "src"
+
+var failures: seq[string]
+
+proc check(cond: bool, what: string) =
+  if cond:
+    echo "ok:   ", what
+  else:
+    failures.add(what)
+    echo "FAIL: ", what
+
+# ---------------------------------------------------------------------------
+# Peak resident memory of this process
+# ---------------------------------------------------------------------------
+
+when defined(windows):
+  type ProcessMemoryCountersEx = object
+    ## `PROCESS_MEMORY_COUNTERS_EX`, as `test_ct_print_full_streams.nim`
+    ## declares it.
+    cb: uint32
+    pageFaultCount: uint32
+    peakWorkingSetSize: uint
+    workingSetSize: uint
+    quotaPeakPagedPoolUsage: uint
+    quotaPagedPoolUsage: uint
+    quotaPeakNonPagedPoolUsage: uint
+    quotaNonPagedPoolUsage: uint
+    pagefileUsage: uint
+    peakPagefileUsage: uint
+    privateUsage: uint
+
+  proc k32GetProcessMemoryInfo(process: Handle,
+      counters: ptr ProcessMemoryCountersEx, cb: uint32): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "K32GetProcessMemoryInfo".}
+
+proc peakResidentBytes(): int64 =
+  ## This process's peak resident memory, from the system's own high-water
+  ## mark: `ru_maxrss` (KiB on Linux, bytes on macOS), or on Windows the
+  ## larger of the peak working set and the peak private commit.
+  when defined(windows):
+    var c: ProcessMemoryCountersEx
+    c.cb = uint32(sizeof(c))
+    doAssert k32GetProcessMemoryInfo(getCurrentProcess(), addr c, c.cb) != 0
+    int64(max(c.peakWorkingSetSize, c.peakPagefileUsage))
+  else:
+    var ru: Rusage
+    doAssert getrusage(RUSAGE_SELF, addr ru) == 0
+    when defined(macosx): int64(ru.ru_maxrss)
+    else: int64(ru.ru_maxrss) * 1024
+
+# ---------------------------------------------------------------------------
+# The damaged frame, and containers to put it in
+# ---------------------------------------------------------------------------
+
+proc frameDeclaring(size: uint64): seq[byte] =
+  ## A complete zstd frame (RFC 8878 §3.1.1) that declares `size` bytes of
+  ## content: the magic number, a descriptor with an 8-byte
+  ## `Frame_Content_Size` and no single-segment flag, a 1 KiB window, the
+  ## size, and one last RLE block of one byte. `ZSTD_getFrameContentSize`
+  ## reads `size` off it and `ZSTD_findFrameCompressedSize` its 18 bytes. It
+  ## holds one byte, so inflating it would fail -- but a reader that sized a
+  ## buffer from it has already allocated what it declares.
+  result = @[0x28'u8, 0xB5, 0x2F, 0xFD, 0xC0, 0x00]
+  for i in 0 ..< 8:
+    result.add byte((size shr (8 * i)) and 0xff)
+  result.add [0x0B'u8, 0x00, 0x00, 0x2A]
+
+proc putU32(s: var seq[byte], v: uint32) =
+  for i in 0 ..< 4: s.add byte((v shr (8 * i)) and 0xff)
+
+proc putU64(s: var seq[byte], v: uint64) =
+  for i in 0 ..< 8: s.add byte((v shr (8 * i)) and 0xff)
+
+proc memberOf(full: openArray[byte], name: string): seq[byte] =
+  for m in collectFullProfileMembers(full).get():
+    if m.name == name:
+      return m.payload
+  doAssert false, "the container carries no " & name
+
+proc rebuilt(full: openArray[byte],
+    replace: openArray[(string, seq[byte])],
+    keep: openArray[string] = []): seq[byte] =
+  ## The container `full` in 1 KiB blocks, every member (or every one named
+  ## in `keep`) in its order and under its name, with the members named in
+  ## `replace` carrying the given bytes instead.
+  var c = createCtfs(SmallBlocks, DefaultMaxRootEntries)
+  for m in collectFullProfileMembers(full).get():
+    if keep.len > 0 and m.name notin keep:
+      continue
+    var payload = m.payload
+    for (name, bytes) in replace:
+      if name == m.name:
+        payload = bytes
+    var f = c.addFile(m.name).get()
+    doAssert c.writeToFile(f, payload).isOk
+  c.toBytes()
+
+proc recording(steps: int): seq[byte] =
+  ## A real recording: `steps` steps with values, one call, two IO events
+  ## and a span, as the split-stream writer writes them.
+  var w = initMultiStreamWriter("", "frame-limit").get()
+  let p = w.registerPath("/src/frame_limit.py").get()
+  let f = w.registerFunction("main").get()
+  let v = w.registerVarname("i").get()
+  doAssert w.registerCall(f, [CallArg(varnameId: v, value: @[0x01'u8])]).isOk
+  for i in 0 ..< steps:
+    doAssert w.registerStep(p, uint64(1 + i mod 7),
+      [VariableValue(varnameId: v, data: @[byte(i and 0x7f)])]).isOk
+    if i == 1:
+      doAssert w.registerIOEvent(elkWrite, "hello\n".toOpenArrayByte(0, 5)).isOk
+      doAssert w.registerIOEvent(elkWrite, "world\n".toOpenArrayByte(0, 5)).isOk
+  doAssert w.registerReturn(@[0x00'u8]).isOk
+  doAssert w.registerSpan(SpanRecord(spanId: 1, spanType: "request",
+    label: "GET /", status: spanStatusOk, startStep: 0,
+    endStep: uint64(steps - 1))).isOk
+  doAssert w.close().isOk
+  result = w.toBytes()
+  discard w.closeCtfs()
+
+proc readsWhole(bytes: seq[byte]): string =
+  ## "" when the trace reader reads every stream of `bytes` to its end, else
+  ## why it does not: the control each case's container must pass.
+  var r = openNewTraceFromBytes(bytes)
+  if r.isErr: return "open: " & r.unsafeError
+  var t = r.get()
+  let steps = t.stepCount()
+  if steps.isErr: return "steps: " & steps.unsafeError
+  for n in 0'u64 ..< steps.get():
+    let s = t.step(n)
+    if s.isErr: return "step " & $n & ": " & s.unsafeError
+  let values = t.valueCount()
+  if values.isErr: return "values: " & values.unsafeError
+  for n in 0'u64 ..< values.get():
+    let s = t.values(n)
+    if s.isErr: return "values " & $n & ": " & s.unsafeError
+  let calls = t.callCount()
+  if calls.isErr: return "calls: " & calls.unsafeError
+  for n in 0'u64 ..< calls.get():
+    let s = t.call(n)
+    if s.isErr: return "call " & $n & ": " & s.unsafeError
+  let events = t.ioEventCount()
+  if events.isErr: return "events: " & events.unsafeError
+  for n in 0'u64 ..< events.get():
+    let s = t.ioEvent(n)
+    if s.isErr: return "event " & $n & ": " & s.unsafeError
+  let (blockSize, maxEntries) = declaredGeometry(bytes)
+  let spanReader = initSpanStreamReader(bytes, blockSize, maxEntries)
+  if spanReader.isErr: return "spans: " & spanReader.unsafeError
+  var spans = spanReader.get()
+  for n in 0'u64 ..< spans.count():
+    let s = spans.readSpan(n)
+    if s.isErr: return "span " & $n & ": " & s.unsafeError
+  var map = openStepMapIn(bytes)
+  if map.isErr: return "step-map.ns: " & map.unsafeError
+  let lines = map.get().loadAll()
+  if lines.isErr: return "step-map.ns: " & lines.unsafeError
+  ""
+
+proc failureOf[T](r: Result[T, string]): string =
+  ## The refusal a reader returned, or "" when it read the input.
+  if r.isErr: r.unsafeError else: ""
+
+# ---------------------------------------------------------------------------
+# The two-sided set of decode sites
+# ---------------------------------------------------------------------------
+
+const
+  DecodeSites = [
+    ("codetracer_ctfs/chunked_compressed_table.nim",
+      "initChunkedCompressedTableReader"),
+    ("codetracer_ctfs/chunked_compressed_table.nim", "chunkSlot"),
+    ("codetracer_ctfs/compact.nim", "appendFrameContent"),
+    ("codetracer_ctfs/page_store.nim", "frameBytes"),
+    ("codetracer_ctfs/seekable_zstd.nim", "decompressFrame"),
+    ("codetracer_ctfs/seekable_zstd.nim", "decompressAllInto"),
+    ("codetracer_ctfs/seekable_zstd.nim", "decompressAll"),
+    ("codetracer_trace_writer/exec_stream.nim", "decodeSpecChunkRecordCount"),
+    ("codetracer_trace_writer/exec_stream.nim", "chunkSlot"),
+    ("codetracer_trace_writer/record_chunk.nim", "load"),
+    ("codetracer_trace_writer/span_stream.nim", "decompressChunkRecords"),
+    ("codetracer_trace_writer/step_map_builder.nim", "inflateChunk"),
+    ("native_decoder.nim", "decompressZstdFrame"),
+  ]
+    ## Every routine of `src/` that inflates a zstd frame out of a container
+    ## or reads the content size one declares. `zstd_bindings.nim` declares
+    ## the primitives and is not a site.
+  DecodePrimitives = ["ZSTD_decompress", "ZSTD_getFrameContentSize",
+    "ZSTD_getDecompressedSize", "zstdDecompressShared"]
+    ## Prefixes: `ZSTD_decompress` covers `ZSTD_decompressDCtx`,
+    ## `ZSTD_decompressStream` and every other entry point of that family.
+  RoutineKeywords = ["proc", "func", "iterator", "template", "method",
+    "converter", "macro"]
+
+proc codeOf(line: string, inString: var bool): string =
+  ## `line` without its comment, and "" for a line inside a triple-quoted
+  ## string; `inString` carries that state from line to line.
+  var i = 0
+  var quoted = false
+  while i < line.len:
+    if line.continuesWith("\"\"\"", i):
+      inString = not inString
+      i += 3
+      continue
+    if inString:
+      inc i
+      continue
+    let c = line[i]
+    if c == '"':
+      quoted = not quoted
+    elif c == '#' and not quoted:
+      break
+    result.add c
+    inc i
+  if inString: result = ""
+
+proc routineStartedBy(code: string): string =
+  ## The name of the routine `code` declares, or "".
+  let s = code.strip(trailing = false)
+  for kw in RoutineKeywords:
+    if s.startsWith(kw & " "):
+      var name = ""
+      for c in s[kw.len + 1 .. ^1].strip(trailing = false):
+        if c in {'A'..'Z', 'a'..'z', '0'..'9', '_', '`'}: name.add c
+        else: break
+      return name.strip(chars = {'`'})
+  ""
+
+type Site = tuple[file, routine: string]
+
+proc decodeSitesInSources(): tuple[sites: seq[Site], checked: HashSet[Site]] =
+  ## Every `(file, routine)` of `src/` whose code calls a decode primitive,
+  ## and those of them whose code calls `checkFrameContentSize`.
+  var found: HashSet[Site]
+  for path in walkDirRec(SrcDir):
+    if not path.endsWith(".nim"): continue
+    let rel = path.relativePath(SrcDir).replace('\\', '/')
+    if rel in ["codetracer_ctfs/zstd_bindings.nim",
+        "codetracer_ctfs/frame_limit.nim"]:
+      continue
+    var stack: seq[(int, string)]
+    var inString = false
+    for raw in lines(path):
+      let code = codeOf(raw, inString)
+      if code.strip().len == 0: continue
+      let indent = code.len - code.strip(trailing = false).len
+      # `): T =` closes a signature whose parameters ran over several lines;
+      # it is still the routine's own line, not the end of it.
+      while stack.len > 0 and stack[^1][0] >= indent and
+          not code.strip().startsWith(")"):
+        discard stack.pop()
+      let started = routineStartedBy(code)
+      if started.len > 0:
+        stack.add((indent, started))
+      let routine = if stack.len > 0: stack[^1][1] else: "<module>"
+      for p in DecodePrimitives:
+        # A call of the primitive, not a routine of that name being declared.
+        if p in code and p notin started:
+          found.incl((rel, routine))
+      if "checkFrameContentSize" in code:
+        result.checked.incl((rel, routine))
+  for s in found: result.sites.add s
+  result.sites.sort()
+
+block the_decode_sites_are_the_listed_ones_and_each_checks_the_limit:
+  let (inSources, checked) = decodeSitesInSources()
+  var listed: seq[Site]
+  for (f, r) in DecodeSites: listed.add((f, r))
+  listed.sort()
+  for s in inSources:
+    check(s in listed, "decode site " & s.file & " " & s.routine &
+      " is listed in DecodeSites")
+  for s in listed:
+    check(s in inSources, "listed decode site " & s.file & " " & s.routine &
+      " still decodes")
+    check(s in checked, s.file & " " & s.routine &
+      " calls checkFrameContentSize")
+
+# ---------------------------------------------------------------------------
+# The cases: one per decode site, each over a real container
+# ---------------------------------------------------------------------------
+
+proc namesTheLimit(refusal: string, declared: uint64): bool =
+  "frame content limit" in refusal and $declared in refusal and
+    $MaxFrameContentSize in refusal
+
+proc refused(site: string, run: proc (declared: uint64): string,
+    large = Declared) =
+  ## Drive `site` with a frame one byte over the limit, then -- only if that
+  ## was refused by name -- with one that declares `large`.
+  let small = run(OneOver)
+  check(namesTheLimit(small, OneOver), site & ": a frame declaring " &
+    $OneOver & " bytes is refused by name (got: " & small & ")")
+  if not namesTheLimit(small, OneOver):
+    echo "      (", site, ": the ", large, "-byte frame is not tried)"
+    return
+  let big = run(large)
+  check(namesTheLimit(big, large), site & ": a frame declaring " & $large &
+    " bytes is refused by name (got: " & big & ")")
+  check(peakResidentBytes() < RssBound, site & ": peak resident memory " &
+    $peakResidentBytes() & " bytes is under " & $RssBound)
+
+let base = recording(5)
+let twoChunks = recording(4100)
+  ## 4,100 steps: two `steps.dat` chunks of the normative 4,096 records.
+
+block the_containers_the_cases_damage_read_whole:
+  check(readsWhole(base) == "", "the recording reads whole: " &
+    readsWhole(base))
+  check(readsWhole(twoChunks) == "", "the two-chunk recording reads whole: " &
+    readsWhole(twoChunks))
+  # ...and so do they rebuilt in 1 KiB blocks, as every case rebuilds them:
+  # a refusal below is the damaged frame's, not the rebuild's.
+  check(readsWhole(rebuilt(base, [])) == "",
+    "the recording rebuilt in 1 KiB blocks reads whole: " &
+    readsWhole(rebuilt(base, [])))
+  check(readsWhole(rebuilt(twoChunks, [])) == "",
+    "the two-chunk recording rebuilt in 1 KiB blocks reads whole: " &
+    readsWhole(rebuilt(twoChunks, [])))
+
+# The headline case: a container of a few kilobytes whose one steps.dat
+# chunk declares 64 GiB.
+const StepStreamMembers = ["meta.dat", "steps.dat", "steps.idx"]
+block a_container_of_a_few_kilobytes_declaring_64_GiB:
+  let intact = rebuilt(base, [], StepStreamMembers)
+  var r = openNewTraceFromBytes(intact)
+  check(r.isOk and r.get().stepCount().get() == 5,
+    "the step stream alone, in 1 KiB blocks, reads its 5 steps")
+  let bomb = rebuilt(base, [("steps.dat", frameDeclaring(Declared))],
+    StepStreamMembers)
+  check(bomb.len <= FewKilobytes, "the container whose one chunk declares " &
+    "64 GiB is a few kilobytes: " & $bomb.len & " bytes")
+
+# exec_stream.decodeSpecChunkRecordCount: the last steps.dat chunk, which the
+# reader inflates at open to count its records.
+refused("steps.dat, its last chunk (opening the step stream)",
+  proc (declared: uint64): string =
+    let bytes = rebuilt(base, [("steps.dat", frameDeclaring(declared))],
+      StepStreamMembers)
+    var r = openNewTraceFromBytes(bytes)
+    if r.isErr: return r.unsafeError
+    failureOf(r.get().stepCount()))
+
+# exec_stream.chunkSlot: a chunk before the last, inflated when read.
+refused("steps.dat, a chunk before the last (reading step 0)",
+  proc (declared: uint64): string =
+    let idx = memberOf(twoChunks, "steps.idx")
+    let dat = memberOf(twoChunks, "steps.dat")
+    let second = int(readU64LE(idx, 12))
+    var newDat = frameDeclaring(declared)
+    newDat.add dat[second .. ^1]
+    var newIdx = idx[0 ..< 4]
+    newIdx.putU64(0)
+    newIdx.putU64(uint64(frameDeclaring(declared).len))
+    let bytes = rebuilt(twoChunks, [("steps.dat", newDat), ("steps.idx", newIdx)])
+    var r = openNewTraceFromBytes(bytes)
+    if r.isErr: return r.unsafeError
+    var t = r.get()
+    let n = t.stepCount()
+    if n.isErr: return n.unsafeError
+    failureOf(t.step(0)))
+
+# record_chunk.load: values.dat, calls.dat and events.dat.
+for (stream, member) in [("values", "values.dat"), ("calls", "calls.dat"),
+    ("events", "events.dat")]:
+  refused(member & ", its last chunk",
+    proc (declared: uint64): string =
+      let bytes = rebuilt(base, [(member, frameDeclaring(declared))])
+      var r = openNewTraceFromBytes(bytes)
+      if r.isErr: return r.unsafeError
+      var t = r.get()
+      case stream
+      of "values": failureOf(t.valueCount())
+      of "calls": failureOf(t.callCount())
+      else: failureOf(t.ioEventCount()))
+
+# span_stream.decompressChunkRecords.
+refused("spans.dat, a chunk (reading span 0)",
+  proc (declared: uint64): string =
+    let bytes = rebuilt(base, [("spans.dat", frameDeclaring(declared))])
+    let r = initSpanStreamReader(bytes, SmallBlocks)
+    if r.isErr: return r.unsafeError
+    var spans = r.get()
+    failureOf(spans.readSpan(0)))
+
+# step_map_builder.inflateChunk: a step-map.ns chunk, in a whole-map load and
+# in a lookup.
+proc stepMapWithFrame(declared: uint64): seq[byte] =
+  ## `base`'s step map with its one chunk's frame replaced.
+  let m = memberOf(base, StepMapFileName)
+  doAssert readU32LE(m, 6) == 1, "the recording's step map has one chunk"
+  result = m[0 ..< StepMapHeaderSize + StepMapChunkEntrySize]
+  result.add frameDeclaring(declared)
+
+refused("step-map.ns, a chunk (loading the whole map)",
+  proc (declared: uint64): string =
+    let bytes = rebuilt(base, [(StepMapFileName, stepMapWithFrame(declared))])
+    var r = openStepMapIn(bytes)
+    if r.isErr: return r.unsafeError
+    failureOf(r.get().loadAll()))
+
+refused("step-map.ns, a chunk (looking one line up)",
+  proc (declared: uint64): string =
+    let bytes = rebuilt(base, [(StepMapFileName, stepMapWithFrame(declared))])
+    var r = openStepMapIn(bytes)
+    if r.isErr: return r.unsafeError
+    var map = r.get()
+    failureOf(map.lookup(0, 1)))
+
+# compact.appendFrameContent: the body of a container stored under the
+# whole-file zstd scheme, which every reader reconstructs before it reads.
+refused("a whole-file zstd body (opening the container)",
+  proc (declared: uint64): string =
+    let (profile, compactImage, _) = selectProfile(base, 1'u64 shl 20).get()
+    doAssert profile == cpCompact, "the recording converts to compact"
+    var stored = storeImage(compactImage, wfcZstd).get()
+    doAssert openNewTraceFromBytes(stored).isOk,
+      "the container under whole-file zstd reads"
+    stored.setLen(V6HeaderSize)
+    stored.add frameDeclaring(declared)
+    failureOf(openNewTraceFromBytes(stored)))
+
+# compact.appendFrameContent again: converting a full container to compact.
+refused("steps.dat, converting the container to compact",
+  proc (declared: uint64): string =
+    let bytes = rebuilt(base, [("steps.dat", frameDeclaring(declared))])
+    failureOf(compactMembersOf(bytes)))
+
+# chunked_compressed_table: the reader of a table of fixed-size records.
+proc tableOf(records: int, chunkSize: uint32): seq[byte] =
+  var c = createCtfs()
+  var w = initChunkedCompressedTableWriter(c, "table", 8, chunkSize).get()
+  for i in 0 ..< records:
+    var rec: array[8, byte]
+    rec[0] = byte(i)
+    doAssert c.append(w, rec).isOk
+  doAssert c.flush(w).isOk
+  c.toBytes()
+
+refused("a chunked table, its last chunk (opening it)",
+  proc (declared: uint64): string =
+    let table = tableOf(3, 4)
+    doAssert initChunkedCompressedTableReader(table, "table", 8).isOk
+    let bytes = rebuilt(table, [("table.dat", frameDeclaring(declared))])
+    failureOf(initChunkedCompressedTableReader(bytes, "table", 8,
+      SmallBlocks)))
+
+refused("a chunked table, a chunk before the last (reading record 0)",
+  proc (declared: uint64): string =
+    let table = tableOf(3, 2)
+    let idx = memberOf(table, "table.idx")
+    let dat = memberOf(table, "table.dat")
+    let second = int(readU64LE(idx, 12))
+    var newDat = frameDeclaring(declared)
+    newDat.add dat[second .. ^1]
+    var newIdx = idx[0 ..< 4]
+    newIdx.putU64(0)
+    newIdx.putU64(uint64(frameDeclaring(declared).len))
+    let bytes = rebuilt(table, [("table.dat", newDat), ("table.idx", newIdx)])
+    var r = initChunkedCompressedTableReader(bytes, "table", 8, SmallBlocks)
+    if r.isErr: return r.unsafeError
+    var t = r.get()
+    var rec: array[8, byte]
+    failureOf(t.read(0, rec)))
+
+# page_store.frameBytes: a frame of the page store's heap, whose size the
+# heap index declares too.
+refused("cppages.hzd, a frame (reading page 0)",
+  proc (declared: uint64): string =
+    var c = createCtfs(maxRootEntries = 0)
+    var ps = createPageStore(c).get()
+    var digest: PageDigest
+    digest[15] = 1
+    var page = newSeq[byte](4096)
+    page[0] = 7
+    doAssert ps.storePage(digest, page).get().isNew
+    doAssert ps.seal(c).isOk
+    let store = c.toBytes()
+    let hzi = memberOf(store, PageStoreHzi)
+    var newHzi = hzi[0 ..< HziHeaderSize]
+    newHzi.putU64(0)
+    newHzi.putU64(declared)
+    var image = new seq[byte]
+    image[] = rebuilt(store, [(PageStoreHzd, frameDeclaring(declared)),
+      (PageStoreHzi, newHzi)])
+    var rd = openImageReader(image)
+    if rd.isErr: return rd.unsafeError
+    var r = rd.get()
+    var reader = openPageStoreReader(r)
+    failureOf(reader.pageBytes(r, 0)))
+
+# seekable_zstd: a frame whose seek-table entry declares its size. The entry
+# is a u32, so the large arm declares 4 GiB - 1 rather than 64 GiB.
+proc seekableDeclaring(declared: uint64): seq[byte] =
+  var enc = newSeekableZstdEncoder(frameThreshold = 64)
+  enc.write([1'u8, 2, 3, 4, 5, 6, 7, 8])
+  result = enc.finish()
+  doAssert initSeekableZstdDecoder(result).get().decompressAll().isOk
+  # One frame: its entry (compressed u32, decompressed u32) is just before
+  # the 9-byte footer.
+  doAssert initSeekableZstdDecoder(result).get().frameCount() == 1
+  let at = result.len - 9 - 8 + 4
+  for i in 0 ..< 4:
+    result[at + i] = byte((uint32(declared) shr (8 * i)) and 0xff)
+
+refused("a seekable-zstd frame (decompressFrame)",
+  proc (declared: uint64): string =
+    let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
+    if dec.isErr: return dec.unsafeError
+    failureOf(dec.get().decompressFrame(0)),
+  large = uint64(high(uint32)))
+
+refused("a seekable-zstd frame (decompressAll)",
+  proc (declared: uint64): string =
+    let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
+    if dec.isErr: return dec.unsafeError
+    failureOf(dec.get().decompressAll()),
+  large = uint64(high(uint32)))
+
+refused("a seekable-zstd frame (decompressAllInto a caller's buffer)",
+  proc (declared: uint64): string =
+    let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
+    if dec.isErr: return dec.unsafeError
+    # The buffer is a few bytes; the length claims what the table declares,
+    # so nothing but the limit stands between the frame and the write.
+    var buf: array[16, byte]
+    failureOf(dec.get().decompressAllInto(addr buf[0], int(declared))),
+  large = uint64(high(uint32)))
+
+# native_decoder.decompressZstdFrame: an MCR thread stream's frame.
+refused("an MCR thread stream's frame (decoding the bundle)",
+  proc (declared: uint64): string =
+    var c = createCtfs()
+    var meta = c.addFile("meta.dat").get()
+    doAssert c.writeToFile(meta, memberOf(base, "meta.dat")).isOk
+    var stream = c.addFile("t00000000000").get()
+    doAssert c.writeToFile(stream, frameDeclaring(declared)).isOk
+    failureOf(decodeNativeDocument(c.toBytes(), NativeOpts())))
+
+# ct-print, which every recorder's tests shell out to: before the limit it
+# aborted out of memory on this container, sizing a buffer for the 64 GiB.
+# Now its reader refuses the frame, and ct-print does with a stream it cannot
+# read what it does by design (`--full` reports its count as -1 and goes on).
+block ct_print_no_longer_allocates_what_the_frame_declares:
+  let path = getTempDir() / "frame_content_limit_steps.ct"
+  writeFile(path, cast[string](rebuilt(base,
+    [("steps.dat", frameDeclaring(Declared))])))
+  let (output, code) = execCmdEx(quoteShell(ensureCtPrint()) & " --full " &
+    quoteShell(path))
+  check("out of memory" notin output,
+    "ct-print --full does not run out of memory on the 64 GiB frame (exit " &
+    $code & ")")
+  check(namesTheLimit(output, Declared) or "\"steps\": -1" in output,
+    "ct-print --full refuses the steps stream: " &
+    output[0 ..< min(output.len, 400)])
+  removeFile(path)
+
+check(peakResidentBytes() < RssBound, "peak resident memory over the whole " &
+  "run is " & $peakResidentBytes() & " bytes, under " & $RssBound)
+
+if failures.len > 0:
+  echo "\n", failures.len, " FAILED:"
+  for f in failures: echo "  - ", f
+  quit(1)
+echo "ALL PASS test_frame_content_limit"

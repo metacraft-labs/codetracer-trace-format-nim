@@ -21,6 +21,7 @@ import results
 import ./types
 import ./container
 import ./zstd_bindings
+import ./frame_limit
 import ./chunk_cache
 
 const DefaultCompressionLevel* = 3
@@ -70,6 +71,7 @@ type
 
   ChunkedCompressedTableReader* = object
     data: seq[byte]          ## raw foo.dat content
+    name: string             ## "foo.dat", for refusals
     chunkSize: uint32        ## from index header
     recordSize: int
     offsets: seq[uint64]     ## chunk offsets parsed from foo.idx
@@ -265,8 +267,12 @@ proc initChunkedCompressedTableReader*(
       unsafeAddr datData[int(lastOff)], csize_t(compressedLen))
     if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
       return err("cannot determine last chunk decompressed size")
+    # The size counts the records the table holds, and is what reading one
+    # of them inflates: a frame over the limit is refused here, at open.
+    let lastSize = ? checkFrameContentSize(uint64(frameSize),
+      baseName & ".dat: chunk " & $(numChunks - 1))
 
-    let lastChunkRecords = uint64(frameSize) div uint64(recordSize)
+    let lastChunkRecords = uint64(lastSize) div uint64(recordSize)
     totalRecords += lastChunkRecords
 
   # Sized before `offsets` is handed to the reader: a field initialiser that
@@ -275,6 +281,7 @@ proc initChunkedCompressedTableReader*(
   var cache = initChunkCache[ChunkMeta](offsets.len, cacheBytes)
   ok(ChunkedCompressedTableReader(
     data: datData,
+    name: baseName & ".dat",
     chunkSize: chunkSize,
     recordSize: recordSize,
     offsets: offsets,
@@ -323,11 +330,13 @@ proc chunkSlot(r: var ChunkedCompressedTableReader,
     # Guard it explicitly: cache slots start empty, so taking `addr data[0]`
     # below would index past the end.
     return err("chunk " & $chunkIdx & " decompresses to zero bytes")
+  let size = ? checkFrameContentSize(uint64(frameSize),
+    r.name & ": chunk " & $chunkIdx)
 
   let slot = r.cache.acquire()
-  r.cache.prepare(slot, int(frameSize))
+  r.cache.prepare(slot, size)
   let decompSize = zstdDecompressShared(
-    addr r.cache.data(slot)[0], csize_t(frameSize),
+    addr r.cache.data(slot)[0], csize_t(size),
     unsafeAddr r.data[int(startOff)], csize_t(compressedLen))
 
   if ZSTD_isError(decompSize) != 0:

@@ -199,6 +199,7 @@ import ../codetracer_ctfs/types
 import ../codetracer_ctfs/container
 import ../codetracer_ctfs/streaming
 import ../codetracer_ctfs/zstd_bindings
+import ../codetracer_ctfs/frame_limit
 import ./varint
 
 export results
@@ -906,10 +907,11 @@ proc decompressChunkRecords(compressed: openArray[byte]):
     unsafeAddr compressed[0], csize_t(compressed.len))
   if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
     return err("cannot determine decompressed size for span chunk")
-  var raw = newSeq[byte](int(frameSize))
-  if frameSize > 0:
+  let size = ? checkFrameContentSize(uint64(frameSize), "spans.dat: a chunk")
+  var raw = newSeq[byte](size)
+  if size > 0:
     let decompSize = ZSTD_decompress(
-      addr raw[0], csize_t(frameSize),
+      addr raw[0], csize_t(size),
       unsafeAddr compressed[0], csize_t(compressed.len))
     if ZSTD_isError(decompSize) != 0:
       return err("zstd decompress failed for span chunk: " &

@@ -41,7 +41,7 @@
 ## without changing the existing native build graph.
 ##
 ## **libzstd.** ``test_ct_print_agreement``, ``test_logical_step_count``,
-## ``test_retired_streams_are_refused`` and
+## ``test_retired_streams_are_refused``, ``test_frame_content_limit`` and
 ## ``test_open_new_trace_reads_the_declared_root`` compile ct-print at
 ## runtime, through ``tests/ct_print_binary.nim``. On POSIX that supplies
 ## ``pkg-config --cflags/--libs libzstd``; the dev shell's
@@ -421,6 +421,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_ct_print_full_streams.nim", binary: "build/test-bin/test_ct_print_full_streams", pool: CtPrintPool, extraPaths: @["tests"]),
   TestSpec(source: "tests/test_call_for_step_matches_reference.nim", binary: "build/test-bin/test_call_for_step_matches_reference"),
   TestSpec(source: "tests/test_logical_step_count.nim", binary: "build/test-bin/test_logical_step_count", pool: CtPrintPool, mm: "arc", extraPaths: @["tests"]),
+  TestSpec(source: "tests/test_frame_content_limit.nim", binary: "build/test-bin/test_frame_content_limit", pool: CtPrintPool, extraPaths: @["tests"]),
   TestSpec(source: "tests/test_retired_streams_are_refused.nim", binary: "build/test-bin/test_retired_streams_are_refused", pool: CtPrintPool, mm: "arc", extraPaths: @["tests"]),
   # The C-ABI tests: each `include`s `codetracer_trace_writer_ffi`, so each
   # compiles `--mm:arc` here and gets `--nimMainPrefix:codetracerTraceWriter`
