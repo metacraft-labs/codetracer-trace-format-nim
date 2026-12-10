@@ -11,6 +11,7 @@ import results
 import codetracer_ctfs/query_protocol
 import codetracer_ctfs/container
 import codetracer_trace_writer/step_encoding
+import codetracer_trace_writer/varint
 import codetracer_trace_writer/exec_stream
 
 # ---------------------------------------------------------------------------
@@ -263,7 +264,7 @@ proc test_auth_result_layout() {.raises: [].} =
   assertEq(rt.get(), rsAuthResult, "response type")
   var pos = 1
   let d = decodeAuthResponse(okBytes, pos)
-  doAssert d.isOk, d.error
+  doAssert d.isOk, $d.error
   assertEq(d.get().status, 0'u64, "status 0 is success")
   doAssert d.get().message == "ok"
   assertEq(d.get().version, 1'u64, "version")
@@ -283,10 +284,25 @@ proc test_auth_result_layout() {.raises: [].} =
   doAssert decodeAuthResponse(okBytes[0 ..< okBytes.len - 1], pos).isErr,
     "AuthResult without compression must be refused"
 
-  # The client refuses a compression it did not offer.
-  doAssert checkAuthResult(offered = 0, d.get()).isErr,
-    "Zstd selected but not offered"
-  doAssert checkAuthResult(offered = CompressionZstdBit, d.get()).isOk
+  # The client refuses a compression it did not offer, and a version above
+  # the highest it offered.
+  doAssert checkAuthResult(offeredVersion = 1, offeredCompression = 0,
+    d.get()).isErr, "Zstd selected but not offered"
+  doAssert checkAuthResult(offeredVersion = 1,
+    offeredCompression = CompressionZstdBit, d.get()).isOk
+  doAssert checkAuthResult(offeredVersion = 3,
+    offeredCompression = CompressionZstdBit, d.get()).isOk,
+    "a version below the client's highest is accepted"
+  var above = d.get()
+  above.version = 2
+  doAssert checkAuthResult(offeredVersion = 1,
+    offeredCompression = CompressionZstdBit, above).isErr,
+    "a version above the client's highest is refused"
+  # A refusal carries the server's own highest version; it is not checked.
+  let refusal = AuthResponse(status: AuthStatusUnsupportedVersion,
+    version: 5, compression: cfNone)
+  doAssert checkAuthResult(offeredVersion = 0, offeredCompression = 0,
+    refusal).isOk
 
   echo "PASS: test_auth_result_layout"
 
@@ -456,7 +472,7 @@ proc test_version_zero_gets_status_4() {.raises: [].} =
   doAssert encoded == expected, "status 4 AuthResult: " & $encoded
   var pos = 1
   let decoded = decodeAuthResponse(encoded, pos)
-  doAssert decoded.isOk, decoded.error
+  doAssert decoded.isOk, $decoded.error
   assertEq(decoded.get().status, 4'u64, "status on the wire")
 
   echo "PASS: test_version_zero_gets_status_4"
@@ -515,7 +531,7 @@ proc test_compression_wrapping_layout() {.raises: [].} =
   doAssert w0.isOk, w0.error
   doAssert w0.get() == raw, "flag 0x00 encode: " & $w0.get()
   let u0 = unwrapResponse(raw, cfZstd)
-  doAssert u0.isOk, u0.error
+  doAssert u0.isOk, $u0.error
   doAssert u0.get() == pong, "flag 0x00 decode"
 
   # Flag 0x01: a Zstd frame. Built by hand: magic, frame header descriptor
@@ -525,9 +541,13 @@ proc test_compression_wrapping_layout() {.raises: [].} =
     0x89, 0x2A]
   let w1 = wrapResponse(pong, cfZstd)
   doAssert w1.isOk, w1.error
-  doAssert w1.get() == zst, "flag 0x01 encode: " & $w1.get()
+  # libzstd chooses the frame's bytes; the layout fixes the flag, and the
+  # frame must decode back to the response.
+  assertEq(w1.get()[0], 0x01'u8, "flag 0x01")
+  let back = unwrapResponse(w1.get(), cfZstd)
+  doAssert back.isOk and back.get() == pong, "flag 0x01 round trip"
   let u1 = unwrapResponse(zst, cfZstd)
-  doAssert u1.isOk, u1.error
+  doAssert u1.isOk, $u1.error
   doAssert u1.get() == pong, "flag 0x01 decode"
 
   # A frame that does not record its content size (as a streaming
@@ -535,7 +555,7 @@ proc test_compression_wrapping_layout() {.raises: [].} =
   let streamed = @[0x01'u8, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x11, 0x00,
     0x00, 0x89, 0x2A]
   let us = unwrapResponse(streamed, cfZstd)
-  doAssert us.isOk, us.error
+  doAssert us.isOk, $us.error
   doAssert us.get() == pong, "frame without content size"
 
   # A larger response round-trips through Zstd.
@@ -594,7 +614,7 @@ proc test_metadata_result_layout() {.raises: [].} =
   doAssert enc == expected, "encode: " & $enc
   var pos = 1
   let d = decodeMetadataResponse(expected, pos)
-  doAssert d.isOk, d.error
+  doAssert d.isOk, $d.error
   let m = d.get()
   doAssert m.program == "p" and m.workdir == "w"
   doAssert m.args == @["a"] and m.paths.len == 0
@@ -620,7 +640,7 @@ proc checkStep(bytes: seq[byte], s: StepResponse, what: string):
   doAssert enc.get() == bytes, what & " encode: " & $enc.get()
   var pos = 1
   let d = decodeStepResponse(bytes, pos)
-  doAssert d.isOk, what & " decode: " & d.error
+  doAssert d.isOk, what & " decode: " & $d.error
   assertEq(pos, bytes.len, what & ": whole StepResult consumed")
   pos = 1
   doAssert decodeStepResponse(bytes[0 ..< bytes.len - 1], pos).isErr,
@@ -688,6 +708,154 @@ proc test_step_result_thread_layout() {.raises: [].} =
   echo "PASS: test_step_result_thread_layout"
 
 # ---------------------------------------------------------------------------
+# Hostile input: (a) frames that declare content size 0
+# ---------------------------------------------------------------------------
+
+proc test_unwrap_size_zero_frame_followed_by_more_data() {.raises: [].} =
+  ## A frame declaring content size 0, or a skippable frame (whose content
+  ## size reads as 0), followed by a frame: the output buffer must grow from
+  ## 0 and the response decompress, not loop.
+  let pongFrame = @[0x28'u8, 0xB5, 0x2F, 0xFD, 0x20, 0x02, 0x11, 0x00, 0x00,
+    0x89, 0x2A]
+  # Descriptor 0x20, content size 0, one last raw block of 0 bytes.
+  let emptyFrame = @[0x28'u8, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00]
+  # Skippable frame: magic 0x184D2A50, 4-byte size 1, one byte.
+  let skippable = @[0x50'u8, 0x2A, 0x4D, 0x18, 0x01, 0x00, 0x00, 0x00, 0xFF]
+  for (name, frames) in [("size-0 frame + frame", emptyFrame & pongFrame),
+                         ("skippable frame + frame", skippable & pongFrame)]:
+    let u = unwrapResponse(@[0x01'u8] & frames, cfZstd)
+    doAssert u.isOk, name & ": " & $u.error
+    doAssert u.get() == @[0x89'u8, 0x2A], name & ": " & $u.get()
+    # And with a limit below what it decompresses to: refused, not looped.
+    let small = unwrapResponse(@[0x01'u8] & frames, cfZstd, maxBytes = 1)
+    doAssert small.isErr, name & ": over the limit"
+    assertEq(small.error.kind, qdeTooLarge, name & ": error kind")
+
+  echo "PASS: test_unwrap_size_zero_frame_followed_by_more_data"
+
+# ---------------------------------------------------------------------------
+# Hostile input: (b) a frame that declares a huge content size
+# ---------------------------------------------------------------------------
+
+proc test_unwrap_refuses_huge_declared_size() {.raises: [].} =
+  ## A ~15-byte frame that declares gigabytes of content is refused with
+  ## `qdeTooLarge` under the default limit, without allocating them.
+  const MiB = 1024 * 1024
+  # Descriptor 0xA0: single segment, 4-byte content size 0xFFFFFFFF.
+  let fourGiB = @[0x01'u8, 0x28, 0xB5, 0x2F, 0xFD, 0xA0, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x11, 0x00, 0x00, 0x89, 0x2A]
+  # Descriptor 0xE0: single segment, 8-byte content size 2^32 and 2^63.
+  var sizes: seq[seq[byte]] = @[fourGiB]
+  for size in [1'u64 shl 32, 1'u64 shl 63]:
+    var f = @[0x01'u8, 0x28, 0xB5, 0x2F, 0xFD, 0xE0]
+    for i in 0 ..< 8:
+      f.add(byte((size shr (8 * i)) and 0xFF))
+    f.add([0x11'u8, 0x00, 0x00, 0x89, 0x2A])
+    sizes.add(f)
+  let before = getMaxMem()
+  for f in sizes:
+    let u = unwrapResponse(f, cfZstd)
+    doAssert u.isErr, "a declared size above the limit must be refused"
+    assertEq(u.error.kind, qdeTooLarge, "error kind")
+  # Nothing near the declared size was ever allocated.
+  doAssert getMaxMem() - before < 64 * MiB,
+    "allocated " & $(getMaxMem() - before) & " bytes for a refused frame"
+
+  echo "PASS: test_unwrap_refuses_huge_declared_size"
+
+# ---------------------------------------------------------------------------
+# Hostile input: (c) lengths and counts beyond the payload
+# ---------------------------------------------------------------------------
+
+proc varintBytes(v: uint64): seq[byte] {.raises: [].} =
+  encodeVarint(v, result)
+
+proc test_hostile_lengths_are_refused() {.raises: [].} =
+  ## Every length and count a response carries is bounded against the
+  ## bytes that remain before it is converted, allocated or sliced: a
+  ## hostile one is a `qdeLengthOutOfBounds` error, never a Defect.
+  for hostile in [1'u64 shl 63, high(uint64), 0'u64]:
+    # 0 stands for "remaining + 1", computed per message below.
+    # Raise: step 0, tag 2, thread 0, type id 7, message length, 2 bytes.
+    var raiseMsg = @[0x84'u8, 0x00, 0x02, 0x00, 0x07]
+    let tailBytes = @[0x62'u8, 0x6F]
+    let raiseLen = if hostile == 0: uint64(tailBytes.len + 1) else: hostile
+    raiseMsg.add(varintBytes(raiseLen))
+    raiseMsg.add(tailBytes)
+    var pos = 1
+    let r = decodeStepResponse(raiseMsg, pos)
+    doAssert r.isErr, "Raise length " & $raiseLen & " must be refused"
+    assertEq(r.error.kind, qdeLengthOutOfBounds,
+      "Raise length " & $raiseLen & " error kind")
+
+    # SourceReload: step 0, tag 8, thread 0, ordinal 2, change count, then
+    # one change (3 bytes) and the in-flight count (1 byte).
+    var reload = @[0x84'u8, 0x00, 0x08, 0x00, 0x02]
+    let reloadTail = @[0x03'u8, 0x04, 0x02, 0x00]
+    let reloadCount =
+      if hostile == 0: uint64(reloadTail.len + 1) else: hostile
+    reload.add(varintBytes(reloadCount))
+    reload.add(reloadTail)
+    pos = 1
+    let s = decodeStepResponse(reload, pos)
+    doAssert s.isErr, "SourceReload count " & $reloadCount & " refused"
+    assertEq(s.error.kind, qdeLengthOutOfBounds,
+      "SourceReload count " & $reloadCount & " error kind")
+
+    # MetadataResult: program length, then num_args.
+    let metaHostile = if hostile == 0: 2'u64 else: hostile
+    var meta = @[0x83'u8]
+    meta.add(varintBytes(metaHostile))
+    meta.add(0x70)
+    pos = 1
+    let m = decodeMetadataResponse(meta, pos)
+    doAssert m.isErr, "MetadataResult program length refused"
+    assertEq(m.error.kind, qdeLengthOutOfBounds, "program length kind")
+    var args = @[0x83'u8, 0x00, 0x00]
+    args.add(varintBytes(metaHostile))
+    args.add(0x00)
+    pos = 1
+    let a = decodeMetadataResponse(args, pos)
+    doAssert a.isErr, "MetadataResult num_args refused"
+    assertEq(a.error.kind, qdeLengthOutOfBounds, "num_args kind")
+
+    # AuthResult message length (3 bytes remain after it).
+    var auth = @[0x88'u8, 0x00]
+    auth.add(varintBytes(if hostile == 0: 4'u64 else: hostile))
+    auth.add([0x6F'u8, 0x01, 0x00])
+    pos = 1
+    let ar = decodeAuthResponse(auth, pos)
+    doAssert ar.isErr, "AuthResult message length refused"
+    assertEq(ar.error.kind, qdeLengthOutOfBounds, "auth message kind")
+
+    # Authenticate token length (a request; string errors).
+    var authReq = @[0x08'u8, 0x01, 0x01]
+    authReq.add(varintBytes(metaHostile))
+    authReq.add(0x74)
+    doAssert decodeRequest(authReq).isErr, "Authenticate token length refused"
+
+  echo "PASS: test_hostile_lengths_are_refused"
+
+proc test_step_result_source_reload_layout() {.raises: [].} =
+  ## A SourceReload is followed by its fields as steps.dat encodes them:
+  ## ordinal, change count, (old id, new id, generation) per change, the
+  ## in-flight frame count.
+  let bytes = @[0x84'u8, 0x06, 0x08, 0x01, 0x02, 0x01, 0x03, 0x04, 0x02, 0x00]
+  let s = checkStep(bytes, StepResponse(stepIndex: 6,
+    eventKind: sekSourceReload, threadId: 1,
+    fields: StepEvent(kind: sekSourceReload, reloadOrdinal: 2,
+      changed: @[SourceReloadChange(oldPathId: 3, newPathId: 4,
+        generation: 2)], inFlightFrames: 0)), "SourceReload")
+  assertEq(s.fields.reloadOrdinal, 2'u64, "ordinal")
+  assertEq(s.fields.changed.len, 1, "changes")
+  assertEq(s.fields.changed[0].oldPathId, 3'u64, "old id")
+  assertEq(s.fields.changed[0].newPathId, 4'u64, "new id")
+  assertEq(s.fields.changed[0].generation, 2'u64, "generation")
+  assertEq(s.fields.inFlightFrames, 0'u64, "in-flight frames")
+
+  echo "PASS: test_step_result_source_reload_layout"
+
+# ---------------------------------------------------------------------------
 # test_step_result_for_delta_step_is_absolute
 # ---------------------------------------------------------------------------
 
@@ -730,7 +898,7 @@ proc test_step_result_for_delta_step_is_absolute() {.raises: [].} =
     doAssert encoded.isOk, encoded.error
     var pos = 1
     let d = decodeStepResponse(encoded.get(), pos)
-    doAssert d.isOk, d.error
+    doAssert d.isOk, $d.error
     let s = d.get()
     assertEq(s.stepIndex, idx, "stepIndex")
     assertEq(s.eventKind, kind, "eventKind")
@@ -787,4 +955,8 @@ test_metadata_result_layout()
 test_step_result_position_layout()
 test_step_result_raise_layout()
 test_step_result_thread_layout()
+test_step_result_source_reload_layout()
+test_unwrap_size_zero_frame_followed_by_more_data()
+test_unwrap_refuses_huge_declared_size()
+test_hostile_lengths_are_refused()
 test_step_result_for_delta_step_is_absolute()
