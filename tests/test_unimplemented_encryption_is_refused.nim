@@ -18,9 +18,13 @@
 ## presence probe (`hasInternalFile`), the whole-file scheme's
 ## `reconstructImage`, `NewTraceReader` from bytes and from a path, the step
 ## map, the legacy reader, the C ABI's `ct_reader_open`, the native-bundle
-## detector, the space analyzer and the live reader -- each over every form of
-## container it reads: version 5, the version-6 full twin, the compact
-## container, and the latter two stored under whole-file zstd.
+## detector, the space analyzer, the live reader, the full-profile member walk
+## and the compact directory decoders the profile conversion uses, and the
+## shipped ct-print in its default view and the three views that probe for a
+## member (`--no-native`, `--correlation-index`, `--spans`, which would
+## otherwise report a refused container as one without that member) -- each
+## over every form of container it reads: version 5, the version-6 full twin,
+## the compact container, and the latter two stored under whole-file zstd.
 ##
 ## DISCRIMINATING: each door is first asserted to OPEN the same container with
 ## byte 6 = 0 (and the member read to return `meta.dat` byte-for-byte), so a
@@ -37,8 +41,9 @@ include codetracer_trace_writer_ffi
 
 {.pop.}
 
-import std/strutils
+import std/[osproc, strutils]
 import ./exact_bytes_file
+import ./ct_print_binary
 import codetracer_trace_reader as legacy_reader
 import codetracer_ctfs/compact
 import codetracer_ctfs/live_reader
@@ -67,6 +72,13 @@ type
     dNative = "detectNativeBundle"
     dSpace = "analyzeCtfs"
     dLive = "openLiveReader"
+    dCollectFull = "collectFullProfileMembers"
+    dCompactDecode = "decodeCompactContainer"
+    dCompactNames = "compactMemberNames"
+    dCtPrint = "ct-print"
+    dCtPrintNoNative = "ct-print --no-native"
+    dCtPrintCorrelation = "ct-print --correlation-index"
+    dCtPrintSpans = "ct-print --spans"
 
   Form = object
     name: string
@@ -101,27 +113,42 @@ proc forms(): seq[Form] =
   let v6 = toV6Full(v5)
   let compactImage = encodeCompactContainer(compactMembersOf(v5).get()).get()
   doAssert isCompactContainer(compactImage)
-  const always = {dGate, dMember, dPresence, dReconstruct, dNewTraceBytes,
-    dNewTracePath, dStepMap, dCAbi}
+  const
+    always = {dGate, dMember, dPresence, dReconstruct, dNewTraceBytes,
+      dNewTracePath, dStepMap, dCAbi, dCtPrint, dCtPrintNoNative,
+      dCtPrintCorrelation}
+    stored = {dReconstruct, dNewTraceBytes, dNewTracePath, dStepMap, dCAbi,
+      dCtPrint, dCtPrintNoNative, dCtPrintCorrelation}
   @[
     Form(name: "version 5", bytes: v5,
-      doors: always + {dLegacy, dNative, dSpace, dLive}),
-    Form(name: "version-6 full", bytes: v6, doors: always + {dLive}),
-    Form(name: "compact", bytes: compactImage, doors: always),
+      doors: always + {dLegacy, dNative, dSpace, dLive, dCollectFull,
+        dCtPrintSpans}),
+    # `ct-print --spans` reads the span stream straight off a full body.
+    Form(name: "version-6 full", bytes: v6,
+      doors: always + {dLive, dCollectFull, dCtPrintSpans}),
+    Form(name: "compact", bytes: compactImage,
+      doors: always + {dCompactDecode, dCompactNames}),
     # Stored under whole-file zstd, the body is not the image any offset in it
     # addresses, so the image doors are not asked; `reconstructImage` and the
     # readers that reconstruct first are.
     Form(name: "version-6 full under whole-file zstd",
-      bytes: compressImage(v6).get(),
-      doors: {dReconstruct, dNewTraceBytes, dNewTracePath, dStepMap, dCAbi}),
+      bytes: compressImage(v6).get(), doors: stored),
     Form(name: "compact under whole-file zstd",
-      bytes: compressImage(compactImage).get(),
-      doors: {dReconstruct, dNewTraceBytes, dNewTracePath, dStepMap, dCAbi}),
+      bytes: compressImage(compactImage).get(), doors: stored),
   ]
 
 proc stamped(bytes: seq[byte], encryption: uint8): seq[byte] =
   result = bytes
   result[EncryptionByte] = encryption
+
+proc ctPrint(args: string, file: string): string =
+  ## The output of the shipped ct-print over `file` when it exits non-zero;
+  ## "" when it exits 0.
+  let (output, code) =
+    try: execCmdEx(quoteShell(ensureCtPrint()) & " " & args & " " &
+      quoteShell(file))
+    except OSError, IOError: ("ct-print could not be run", -1)
+  if code == 0: "" else: "exit " & $code & ": " & output
 
 proc outcome(door: Door, bytes: seq[byte], file: string,
     metaDat: seq[byte]): string =
@@ -160,6 +187,13 @@ proc outcome(door: Door, bytes: seq[byte], file: string,
       var reader = r.get()
       reader.close()
       ""
+  of dCollectFull: refusal(collectFullProfileMembers(bytes))
+  of dCompactDecode: refusal(decodeCompactContainer(bytes))
+  of dCompactNames: refusal(compactMemberNames(bytes))
+  of dCtPrint: ctPrint("", file)
+  of dCtPrintNoNative: ctPrint("--no-native", file)
+  of dCtPrintCorrelation: ctPrint("--correlation-index", file)
+  of dCtPrintSpans: ctPrint("--spans", file)
 
 proc test_every_door_opens_byte_6_zero_and_refuses_1_and_2_by_name() =
   let all = forms()

@@ -1305,6 +1305,30 @@ proc detectAutoKind(filePath: string): (AutoDetectKind, string) =
     return (adkNative, "")
   (adkV4MultiStream, "")
 
+proc refuseUnimplementedEncryption(filePath: string) =
+  ## Quit, naming the value, when `filePath` is a CTFS container whose header
+  ## byte 6 declares an encryption this library does not implement: any but
+  ## `0` (`ctfs-container.md` §1, §1c).
+  ##
+  ## Checked once, before any view, from the header alone. The views that
+  ## probe for a member (`--correlation-index`, `--spans`, the `steps.dat`
+  ## check) would otherwise report a refused container as one without that
+  ## member, which names the wrong fact. A file shorter than the byte, or one
+  ## without the magic, is left to the view, which says what it is.
+  var head: array[EncryptionOffset + 1, byte]
+  var f: File
+  if not open(f, filePath, fmRead):
+    return
+  let n =
+    try: f.readBuffer(addr head[0], head.len)
+    except IOError: 0
+  close(f)
+  if n < head.len or not ctfs_container.hasCtfsMagic(head):
+    return
+  let refusal = ctfsEncryptionError(head)
+  if refusal.len > 0:
+    quit("ct-print: refusing " & filePath & ": " & refusal)
+
 proc main() =
   var format = "text"
   var filePath = ""
@@ -1354,6 +1378,7 @@ proc main() =
     quit(1)
 
   let opts = FullOpts(stripPaths: stripPaths, jsonOut: jsonOut)
+  refuseUnimplementedEncryption(filePath)
 
   if format == "correlation-index":
     printCorrelationIndexV4(filePath, opts)

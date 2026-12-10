@@ -111,9 +111,9 @@ proc openClosedCtfs*(path: string): Result[Ctfs, string] =
   let encryption = ctfsEncryptionError(data)
   if encryption.len > 0:
     return err(appendError(path,
-      "is encrypted or declares an encryption this library does not " &
-      "implement; its block mapping is opaque without the key, so no " &
-      "internal file can be added: " & encryption))
+      "declares an encryption this library does not implement (an " &
+      "encrypted container's block mapping is opaque without the key), so " &
+      "no internal file can be added: " & encryption))
 
   let blockSize = readU32LE(data, 8)
   let refusal = blockSizeRefusal(blockSize)

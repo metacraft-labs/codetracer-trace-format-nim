@@ -1329,10 +1329,18 @@ proc readCtfsProfile*(data: openArray[byte]): Result[CtfsProfile, string] =
   ## KNOWN version with a fully specified body — not a default applied to an
   ## unrecognised value. Version 6 reads byte 16 and parses it against the
   ## closed set. Every other version is the refusal `ctfsVersionError` gives,
-  ## which is what keeps the two cases apart.
+  ## which is what keeps the two cases apart. A header declaring an encryption
+  ## this library does not implement is refused at either version
+  ## (`ctfsEncryptionError`).
   if data.len < 6:
     return err(ctfsVersionError(data))
   if data[5] == CtfsVersionV6:
+    # Byte 6 first, as `ctfsVersionError` checks it for version 5: a profile
+    # read out of a header whose encryption this library cannot undo would
+    # let a caller walk a body it cannot read (`ctfs-container.md` §1).
+    let encryption = ctfsEncryptionError(data)
+    if encryption.len > 0:
+      return err(encryption)
     if data.len <= V6ProfileOffset:
       return err("CTFS header declares version " & $CtfsVersionV6 &
         " but is only " & $data.len & " bytes, too short to carry the " &
@@ -1352,6 +1360,9 @@ proc readWholeFileCompression*(
   if data.len < 6:
     return err(ctfsVersionError(data))
   if data[5] == CtfsVersionV6:
+    let encryption = ctfsEncryptionError(data)
+    if encryption.len > 0:
+      return err(encryption)
     if data.len <= V6CompressionOffset:
       return err("CTFS header declares version " & $CtfsVersionV6 &
         " but is only " & $data.len & " bytes, too short to carry the " &
