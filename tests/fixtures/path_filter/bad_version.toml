@@ -4,3 +4,4 @@ version = 99
 
 [scope]
 default_exec = "skip"
+default_value_action = "allow"

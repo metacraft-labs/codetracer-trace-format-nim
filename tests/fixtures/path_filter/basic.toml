@@ -5,6 +5,7 @@ description = "Skip stdlib paths; trace user code explicitly"
 
 [scope]
 default_exec = "trace"
+default_value_action = "allow"
 
 [[scope.rules]]
 selector = "file:glob:**/lib/std/**"

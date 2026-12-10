@@ -15,8 +15,25 @@
 ## proc compileFilters*(paths: seq[string]): Result[Classifier, string]
 ## proc compileFiltersInline*(toml: string;
 ##                            sourceName: string): Result[Classifier, string]
+## proc composeFilters*(base: Classifier;
+##                      paths: seq[string]): Result[Classifier, string]
+## proc composeFiltersInline*(base: Classifier; toml: string;
+##                            sourceName: string): Result[Classifier, string]
 ## proc classify*(c: Classifier; path: string): Decision
 ## ```
+##
+## Composition follows `Materialized-Trace-Filters.md` § 4 "Evaluation
+## order" in `codetracer-trace-format-spec`. The filters of a chain fold
+## into one classifier: the first filter states `default_exec` and
+## `default_value_action`, and a chain whose first filter omits either, or
+## writes `"inherit"`, is refused. A later filter, and every rule, replaces
+## only what it states: an omitted `default_exec`, `default_value_action`,
+## `exec` or `value_default`, or one written `"inherit"`, keeps the value
+## composed so far. `compileFilters` folds one list of files;
+## `composeFilters` folds more files onto a classifier that already holds a
+## chain, which is how a recorder layers its sources (builtin default,
+## auto-discovered file, environment variable, command line) without
+## re-deriving any of these rules itself.
 ##
 ## Hot-path note (spec § 6): this module performs filter classification at
 ## scope-registration time. Recorders MUST cache the resulting `Decision`
@@ -90,25 +107,40 @@ type
 
   ScopeRule* = object
     selector*: Selector
-    exec*: ExecAction
+    exec*: Option[ExecAction]
+      ## The execution policy the rule states. `none` when the rule omits
+      ## `exec` or writes `"inherit"`: a matching rule then keeps the
+      ## policy composed so far.
     reason*: string
-    # Tier-2 fields parsed but unused by the Tier-1 classifier.
     valueDefault*: Option[ValueAction]
+      ## The value default the rule states; `none` keeps the composed one,
+      ## as for `exec`.
     # For matchedRuleSource diagnostic:
     sourceFile*: string
     sourceLine*: int
 
   Decision* = object
     exec*: ExecAction
+    valueDefault*: ValueAction
+      ## The value default composed for the scope (spec § 4 "Evaluation
+      ## order", step 3). Only a Tier-2 recorder consults it; this library
+      ## does not compose value patterns yet.
     matchedRuleSource*: string
+      ## `<source>:<line>` of the last matching rule that states `exec`;
+      ## empty when the composed `default_exec` decided.
 
   Classifier* = object
     defaultExec*: ExecAction
+      ## The `default_exec` composed over the chain.
+    defaultValueAction*: ValueAction
+      ## The `default_value_action` composed over the chain.
     rules*: seq[ScopeRule]
     warnings*: seq[string]
     sources*: seq[string]
-      ## File paths (or sentinel sourceName values) that contributed
-      ## rules, in composition order.
+      ## File paths (or sentinel sourceName values) of the filters composed
+      ## into this classifier, in composition order. A classifier without
+      ## sources holds no filter yet, so the next filter composed onto it
+      ## is the first of its chain.
 
 # ---------------------------------------------------------------------------
 # Glob -> regex translation
@@ -678,19 +710,28 @@ proc lookupKey(t: TomlTable; key: string): Option[TomlValue] {.raises: [].} =
       return some(v)
   return none(TomlValue)
 
-proc parseExec(v: TomlValue): Result[ExecAction, string] {.raises: [].} =
+const inheritAction = "inherit"
+  ## Valid for `exec`, `value_default`, `default_exec` and
+  ## `default_value_action`: keep the value composed so far, exactly as if
+  ## the key were omitted.
+
+proc parseExec(v: TomlValue): Result[Option[ExecAction], string] {.raises: [].} =
+  ## `none` for `"inherit"`.
   if v.kind != tvString:
     return err("exec/default_exec must be a string")
   case v.strVal
-  of "trace": ok(eaTrace)
-  of "skip": ok(eaSkip)
+  of "trace": ok(some(eaTrace))
+  of "skip": ok(some(eaSkip))
+  of inheritAction: ok(none(ExecAction))
   else: err("unknown exec action '" & v.strVal & "'")
 
-proc parseValueActionFromStr(s: string): Result[ValueAction, string] {.raises: [].} =
+proc parseValueActionFromStr(s: string): Result[Option[ValueAction], string] {.raises: [].} =
+  ## `none` for `"inherit"`.
   case s
-  of "allow": ok(vaAllow)
-  of "redact": ok(vaRedact)
-  of "drop": ok(vaDrop)
+  of "allow": ok(some(vaAllow))
+  of "redact": ok(some(vaRedact))
+  of "drop": ok(some(vaDrop))
+  of inheritAction: ok(none(ValueAction))
   else: err("unknown value action '" & s & "'")
 
 proc compileScopeRule(t: TomlTable; sourceName: string):
@@ -704,11 +745,13 @@ proc compileScopeRule(t: TomlTable; sourceName: string):
 
   let selector = ? parseSelector(selOpt.get.strVal)
 
+  # An omitted `exec` keeps the policy composed so far, like "inherit": a
+  # rule may exist only to set `value_default` (spec § 4 "Evaluation
+  # order", step 3).
+  var exec = none(ExecAction)
   let execOpt = lookupKey(t, "exec")
-  if execOpt.isNone:
-    return err(sourceName & ":" & $t.line &
-               ": [[scope.rules]] entry missing 'exec' field")
-  let exec = ? parseExec(execOpt.get)
+  if execOpt.isSome:
+    exec = ? parseExec(execOpt.get)
 
   var reason = ""
   let reasonOpt = lookupKey(t, "reason")
@@ -722,8 +765,7 @@ proc compileScopeRule(t: TomlTable; sourceName: string):
   if vdOpt.isSome:
     if vdOpt.get.kind != tvString:
       return err(sourceName & ":" & $t.line & ": 'value_default' must be a string")
-    let va = ? parseValueActionFromStr(vdOpt.get.strVal)
-    valueDefault = some(va)
+    valueDefault = ? parseValueActionFromStr(vdOpt.get.strVal)
 
   ok(ScopeRule(
     selector: selector,
@@ -739,14 +781,34 @@ proc isTier2Kind(k: SelectorKind): bool {.raises: [].} =
   of skLocal, skGlobal, skArg, skRet, skAttr: true
   else: false
 
-proc loadDoc(c: var Classifier; doc: TomlDoc; sourceName: string):
-    Result[void, string] {.raises: [].} =
-  ## Apply a parsed TOML doc to the classifier in source order.
+proc firstFilterDefaultErr(sourceName: string; key: string; keyLine: int;
+                           allowed: string): string {.raises: [].} =
+  ## The refusal of a chain whose first filter does not state `key`.
+  ## `keyLine` is the line of an `"inherit"` the filter wrote, 0 if it
+  ## omits the key.
+  if keyLine > 0:
+    sourceName & ":" & $keyLine & ": the first filter of a chain must state" &
+      " [scope] " & key & " (" & allowed & "), not \"" & inheritAction & "\""
+  else:
+    sourceName & ": the first filter of a chain must state [scope] " & key &
+      " (" & allowed & ")"
+
+proc loadDoc(c: var Classifier; doc: TomlDoc; sourceName: string;
+             first: bool): Result[void, string] {.raises: [].} =
+  ## Apply a parsed TOML doc to the classifier in source order. `first` is
+  ## set when the doc opens its chain: it must then state both defaults.
   # Tables we recognize:
   #   [meta]                       (only `version` is enforced)
   #   [scope]                      default_exec / default_value_action
   #   [[scope.rules]]              a scope rule
   #   [[scope.rules.value_patterns]]  ignored (Tier 2)
+  #
+  # The defaults this doc states. An omitted key or "inherit" leaves them
+  # `none`, which keeps what the earlier filters composed.
+  var statedExec = none(ExecAction)
+  var statedValueAction = none(ValueAction)
+  var execInheritLine = 0
+  var valueActionInheritLine = 0
   for t in doc.tables:
     case t.name
     of "meta":
@@ -765,15 +827,21 @@ proc loadDoc(c: var Classifier; doc: TomlDoc; sourceName: string):
     of "scope":
       let deOpt = lookupKey(t, "default_exec")
       if deOpt.isSome:
-        c.defaultExec = ? parseExec(deOpt.get)
+        let de = ? parseExec(deOpt.get)
+        if de.isSome:
+          statedExec = de
+        elif statedExec.isNone:
+          execInheritLine = deOpt.get.line
       let dvaOpt = lookupKey(t, "default_value_action")
       if dvaOpt.isSome:
         if dvaOpt.get.kind != tvString:
           return err(sourceName & ":" & $dvaOpt.get.line &
                      ": 'default_value_action' must be a string")
-        discard ? parseValueActionFromStr(dvaOpt.get.strVal)
-        # Value-default itself is Tier-2 state. Tier-1 ignores it but we
-        # validate the value here so a malformed default is caught early.
+        let dva = ? parseValueActionFromStr(dvaOpt.get.strVal)
+        if dva.isSome:
+          statedValueAction = dva
+        elif statedValueAction.isNone:
+          valueActionInheritLine = dvaOpt.get.line
     of "scope.rules":
       if not t.isArrayElem:
         return err(sourceName & ":" & $t.line &
@@ -813,33 +881,62 @@ proc loadDoc(c: var Classifier; doc: TomlDoc; sourceName: string):
       # Tier-N filter file may carry new sections we don't recognize.
       c.warnings.add(sourceName & ":" & $t.line &
                      ": unknown table '[" & t.name & "]' ignored")
+
+  # Spec § 4 "Evaluation order", step 1: the first filter states both
+  # defaults; a later one replaces only what it states.
+  if first:
+    if statedExec.isNone:
+      return err(firstFilterDefaultErr(sourceName, "default_exec",
+                                       execInheritLine, "\"trace\" or \"skip\""))
+    if statedValueAction.isNone:
+      return err(firstFilterDefaultErr(sourceName, "default_value_action",
+                                       valueActionInheritLine,
+                                       "\"allow\", \"redact\" or \"drop\""))
+  if statedExec.isSome:
+    c.defaultExec = statedExec.get
+  if statedValueAction.isSome:
+    c.defaultValueAction = statedValueAction.get
   ok()
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-proc compileFiltersInline*(toml: string; sourceName: string):
-    Result[Classifier, string] {.raises: [].} =
-  ## Compile a filter from an inline TOML string. `sourceName` is used
-  ## in diagnostic messages and recorded as the contributing source.
-  var c = Classifier(defaultExec: eaTrace)
+proc composeDoc(c: var Classifier; toml: string; sourceName: string):
+    Result[void, string] {.raises: [].} =
+  ## Fold one filter onto `c`. It opens the chain when `c` holds no filter
+  ## yet.
+  let first = c.sources.len == 0
   c.sources.add(sourceName)
   var doc: TomlDoc
   var perr: TomlError
   if not parseToml(toml, sourceName, doc, perr):
     return err(sourceName & ":" & $perr.line & ": " & perr.msg)
-  let res = loadDoc(c, doc, sourceName)
-  if res.isErr:
-    return err(res.error)
+  loadDoc(c, doc, sourceName, first)
+
+proc composeFiltersInline*(base: Classifier; toml: string; sourceName: string):
+    Result[Classifier, string] {.raises: [].} =
+  ## Compose an inline TOML filter onto `base`, after the filters `base`
+  ## already holds: its rules follow theirs, and the defaults it omits or
+  ## writes as `"inherit"` keep what `base` composed. When `base` holds no
+  ## filter (no `sources`), this filter opens the chain and must state both
+  ## defaults. `sourceName` is used in diagnostics and recorded as the
+  ## contributing source. `base` itself is not modified.
+  var c = base
+  ? composeDoc(c, toml, sourceName)
   ok(c)
 
-proc compileFilters*(paths: seq[string]): Result[Classifier, string] {.raises: [].} =
-  ## Compile a list of TOML filter files in composition order. Later
-  ## files override earlier ones per spec § 5.
-  var c = Classifier(defaultExec: eaTrace)
+proc composeFilters*(base: Classifier; paths: seq[string]):
+    Result[Classifier, string] {.raises: [].} =
+  ## Compose TOML filter files onto `base`, in order, as
+  ## `composeFiltersInline` composes one. A recorder that loads its chain
+  ## from several sources (builtin default, auto-discovered file,
+  ## environment variable, command line; spec § 5) composes each source's
+  ## files onto the classifier of the sources before it, so the chain
+  ## composes as one list (spec § 4 "Evaluation order"). `base` itself is
+  ## not modified.
+  var c = base
   for path in paths:
-    c.sources.add(path)
     var content = ""
     try:
       content = readFile(path)
@@ -849,14 +946,27 @@ proc compileFilters*(paths: seq[string]): Result[Classifier, string] {.raises: [
       return err("failed to read filter file '" & path & "': " & e.msg)
     except Exception as e:
       return err("failed to read filter file '" & path & "': " & e.msg)
-    var doc: TomlDoc
-    var perr: TomlError
-    if not parseToml(content, path, doc, perr):
-      return err(path & ":" & $perr.line & ": " & perr.msg)
-    let res = loadDoc(c, doc, path)
-    if res.isErr:
-      return err(res.error)
+    ? composeDoc(c, content, path)
   ok(c)
+
+proc emptyChain(): Classifier {.raises: [].} =
+  ## A classifier that holds no filter. It traces every scope; the first
+  ## filter composed onto it opens the chain.
+  Classifier(defaultExec: eaTrace, defaultValueAction: vaAllow)
+
+proc compileFiltersInline*(toml: string; sourceName: string):
+    Result[Classifier, string] {.raises: [].} =
+  ## Compile a filter from an inline TOML string. It opens its chain, so
+  ## it must state `default_exec` and `default_value_action`. `sourceName`
+  ## is used in diagnostic messages and recorded as the contributing
+  ## source.
+  composeFiltersInline(emptyChain(), toml, sourceName)
+
+proc compileFilters*(paths: seq[string]): Result[Classifier, string] {.raises: [].} =
+  ## Compile a list of TOML filter files in composition order (spec § 5).
+  ## The first file opens the chain and must state both defaults; later
+  ## files replace only what they state. An empty list filters nothing.
+  composeFilters(emptyChain(), paths)
 
 proc matchesScope(sel: Selector; path: string): bool {.raises: [].} =
   ## Tier-1 selector match. The library does not interpret `pkg` vs
@@ -869,16 +979,23 @@ proc matchesScope(sel: Selector; path: string): bool {.raises: [].} =
   matches(sel.matcher, path)
 
 proc classify*(c: Classifier; path: string): Decision {.raises: [].} =
-  ## Classify a scope path. Walks rules in source order; later matches
-  ## override earlier; the final decision is the last-matched rule's
-  ## action, or `defaultExec` if nothing matched.
+  ## Classify a scope path (spec § 4 "Evaluation order", step 3). Start
+  ## from the composed defaults and walk the rules in composition order,
+  ## with no backtracking: a matching rule's stated `exec` replaces the
+  ## execution policy and its stated `value_default` the value default; a
+  ## rule that omits either, or writes `"inherit"`, keeps it.
   var exec = c.defaultExec
+  var valueDefault = c.defaultValueAction
   var matchedSrc = ""
   for r in c.rules:
     if matchesScope(r.selector, path):
-      exec = r.exec
-      matchedSrc = r.sourceFile & ":" & $r.sourceLine
-  Decision(exec: exec, matchedRuleSource: matchedSrc)
+      if r.exec.isSome:
+        exec = r.exec.get
+        matchedSrc = r.sourceFile & ":" & $r.sourceLine
+      if r.valueDefault.isSome:
+        valueDefault = r.valueDefault.get
+  Decision(exec: exec, valueDefault: valueDefault,
+           matchedRuleSource: matchedSrc)
 
 # ---------------------------------------------------------------------------
 # Convenience accessors

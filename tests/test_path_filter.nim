@@ -6,7 +6,10 @@
 ##   1. Selector grammar parsing
 ##   2. Match types (glob / regex / literal)
 ##   3. Rule evaluation order (later overrides earlier)
-##   4. Filter chain composition across multiple TOML files
+##   4. Filter chain composition across multiple TOML files, and the
+##      defaults and rules a filter omits or writes as "inherit" (format
+##      spec, Materialized-Trace-Filters.md § 4 "Evaluation order"),
+##      within one compile and across layers composed onto a classifier
 ##   5. Validation (bad TOML, unknown selector kind, unsupported version,
 ##      Tier-2 selectors warn-and-skip)
 ##   6. Integration: load a fixture TOML and classify a corpus
@@ -160,6 +163,7 @@ proc test_default_when_no_rule_matches() {.raises: [].} =
   let toml = """
 [scope]
 default_exec = "trace"
+default_value_action = "allow"
 
 [[scope.rules]]
 selector = "file:literal:/foo.nim"
@@ -175,6 +179,7 @@ proc test_default_skip() {.raises: [].} =
   let toml = """
 [scope]
 default_exec = "skip"
+default_value_action = "allow"
 """
   let c = ensureOk(compileFiltersInline(toml, "<test>"), "compile")
   doAssert classify(c, "anything").exec == eaSkip
@@ -184,6 +189,7 @@ proc test_later_rule_overrides_earlier() {.raises: [].} =
   let toml = """
 [scope]
 default_exec = "trace"
+default_value_action = "allow"
 
 [[scope.rules]]
 selector = "file:glob:**/std/**"
@@ -213,6 +219,7 @@ proc test_matched_rule_source_for_default() {.raises: [].} =
   let toml = """
 [scope]
 default_exec = "skip"
+default_value_action = "allow"
 """
   let c = ensureOk(compileFiltersInline(toml, "<test>"), "compile")
   let d = classify(c, "/anything")
@@ -231,6 +238,7 @@ proc test_chain_composition_via_inline() {.raises: [].} =
   let tomlBase = """
 [scope]
 default_exec = "trace"
+default_value_action = "allow"
 
 [[scope.rules]]
 selector = "file:glob:**/std/**"
@@ -256,10 +264,241 @@ proc test_chain_composition_via_files() {.raises: [].} =
   echo "PASS: test_chain_composition_via_files"
 
 proc test_crlf_blank_lines() {.raises: [].} =
-  let toml = "[scope]\r\n\r\ndefault_exec = \"skip\"\r\n"
+  let toml = "[scope]\r\n\r\ndefault_exec = \"skip\"\r\n" &
+    "default_value_action = \"allow\"\r\n"
   let c = ensureOk(compileFiltersInline(toml, "<crlf>"), "crlf")
   doAssert classify(c, "/anything").exec == eaSkip
   echo "PASS: test_crlf_blank_lines"
+
+# ---------------------------------------------------------------------------
+# 4b. Omitted keys, "inherit", and the defaults of a chain's first filter
+#     (format spec, Materialized-Trace-Filters.md § 4 "Evaluation order")
+# ---------------------------------------------------------------------------
+
+proc test_rule_without_exec_keeps_composed_exec() {.raises: [].} =
+  # A rule may state only `value_default`. It compiles, and the execution
+  # policy composed so far is kept: an earlier rule's `trace`, and the
+  # [scope] default where no rule stating `exec` matched.
+  let toml = """
+[scope]
+default_exec = "skip"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:literal:app.payments"
+exec = "trace"
+
+[[scope.rules]]
+selector = "pkg:regex:app\\..*"
+value_default = "redact"
+"""
+  let c = ensureOk(compileFiltersInline(toml, "<no-exec>"),
+                   "rule without exec")
+  doAssert ruleCount(c) == 2
+  doAssert classify(c, "app.payments").exec == eaTrace,
+    "a rule without exec must keep the earlier rule's trace"
+  doAssert classify(c, "app.ledger").exec == eaSkip,
+    "a rule without exec must keep the [scope] default skip"
+  echo "PASS: test_rule_without_exec_keeps_composed_exec"
+
+proc test_rule_exec_inherit_keeps_composed_exec() {.raises: [].} =
+  # `exec = "inherit"` is the explicit spelling of an omitted exec.
+  let toml = """
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "file:glob:**/vendor/**"
+exec = "skip"
+
+[[scope.rules]]
+selector = "file:glob:**/vendor/patched/**"
+exec = "inherit"
+value_default = "inherit"
+"""
+  let c = ensureOk(compileFiltersInline(toml, "<inherit>"), "exec = inherit")
+  doAssert classify(c, "/repo/vendor/patched/a.nim").exec == eaSkip,
+    "exec = inherit must keep the earlier rule's skip"
+  doAssert classify(c, "/repo/src/a.nim").exec == eaTrace,
+    "exec = inherit must keep the [scope] default trace"
+  echo "PASS: test_rule_exec_inherit_keeps_composed_exec"
+
+proc test_first_filter_must_state_both_defaults() {.raises: [].} =
+  # The first filter of a chain states `default_exec` and
+  # `default_value_action`; omitting either, or writing "inherit", is
+  # refused rather than read as `trace` / `allow`.
+  let noDefaultExec = """
+[scope]
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "file:glob:**/std/**"
+exec = "skip"
+"""
+  let r1 = compileFiltersInline(noDefaultExec, "<no-default-exec>")
+  doAssert r1.isErr, "a first filter without default_exec must be refused"
+  doAssert r1.error.contains("<no-default-exec>") and
+    r1.error.contains("default_exec"), "error: " & r1.error
+
+  let noDefaultValue = """
+[scope]
+default_exec = "trace"
+"""
+  let r2 = compileFiltersInline(noDefaultValue, "<no-default-value>")
+  doAssert r2.isErr,
+    "a first filter without default_value_action must be refused"
+  doAssert r2.error.contains("default_value_action"), "error: " & r2.error
+
+  let inheritDefaults = """
+[scope]
+default_exec = "inherit"
+default_value_action = "allow"
+"""
+  let r3 = compileFiltersInline(inheritDefaults, "<inherit-default>")
+  doAssert r3.isErr, "a first filter with default_exec = inherit must be refused"
+  doAssert r3.error.contains("default_exec") and
+    r3.error.contains("first filter"), "error: " & r3.error
+
+  # No [scope] table at all: the rules-only shape that is fine later in a
+  # chain cannot open one.
+  let r4 = compileFilters(@[fixtureDir() / "override.toml"])
+  doAssert r4.isErr, "a rules-only first filter must be refused"
+  doAssert r4.error.contains("override.toml"), "error: " & r4.error
+  echo "PASS: test_first_filter_must_state_both_defaults"
+
+# A filter that records only `/repo/src`: the shape of a project filter
+# that skips everything and opts in to its own code.
+const skipByDefaultToml = """
+[scope]
+default_exec = "skip"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "file:glob:/repo/src/**"
+exec = "trace"
+"""
+
+proc test_later_filter_keeps_omitted_and_inherited_defaults() {.raises: [].} =
+  # Within one chain, a later filter that omits a default or writes
+  # "inherit" keeps the composed one; a stated default replaces it.
+  let base = ensureOk(compileFiltersInline(skipByDefaultToml, "<base>"), "base")
+  let inherits = ensureOk(composeFiltersInline(base, """
+[scope]
+default_exec = "inherit"
+default_value_action = "inherit"
+""", "<inherits>"), "inherit both defaults")
+  doAssert inherits.defaultExec == eaSkip
+  doAssert inherits.defaultValueAction == vaAllow
+  doAssert classify(inherits, "/elsewhere/a.nim").exec == eaSkip
+
+  let replaces = ensureOk(composeFiltersInline(inherits, """
+[scope]
+default_value_action = "redact"
+""", "<replaces>"), "state one default")
+  doAssert replaces.defaultExec == eaSkip, "omitted default_exec is kept"
+  doAssert replaces.defaultValueAction == vaRedact
+  let d = classify(replaces, "/elsewhere/a.nim")
+  doAssert d.exec == eaSkip and d.valueDefault == vaRedact
+  echo "PASS: test_later_filter_keeps_omitted_and_inherited_defaults"
+
+proc test_compose_layer_keeps_skip_default() {.raises: [].} =
+  # A recorder composes its sources layer by layer: here a skip-by-default
+  # filter, then a rules-only filter from another source. The second layer
+  # adds its rule and keeps the `skip` default, exactly as the two files
+  # compose inside one compileFilters call.
+  let base = ensureOk(compileFiltersInline(skipByDefaultToml, "<env>"), "env")
+  let override = fixtureDir() / "override.toml"
+  let layered = ensureOk(composeFilters(base, @[override]), "cli layer")
+  doAssert layered.defaultExec == eaSkip,
+    "a rules-only layer must keep the skip default, got " & $layered.defaultExec
+  doAssert layered.sources == @["<env>", override]
+  doAssert ruleCount(layered) == 2
+  # No rule names these: the skip default decides.
+  doAssert classify(layered, "/vendor/x.nim").exec == eaSkip
+  doAssert classify(layered, "/repo/lib/std/other.nim").exec == eaSkip
+  # The first layer's rule, and the second layer's.
+  doAssert classify(layered, "/repo/src/a.nim").exec == eaTrace
+  doAssert classify(layered, "/repo/lib/std/important.nim").exec == eaTrace
+  # composeFilters returns a new classifier; the base is unchanged.
+  doAssert base.sources == @["<env>"] and ruleCount(base) == 1
+
+  # The same files in one list compose the same way.
+  let tmp = getTempDir() / "test_path_filter_skip_by_default.toml"
+  try:
+    writeFile(tmp, skipByDefaultToml)
+  except IOError, OSError:
+    doAssert false, "cannot write " & tmp
+  let oneList = ensureOk(compileFilters(@[tmp, override]), "one list")
+  doAssert oneList.defaultExec == layered.defaultExec
+  for p in ["/vendor/x.nim", "/repo/lib/std/other.nim", "/repo/src/a.nim",
+            "/repo/lib/std/important.nim"]:
+    doAssert classify(oneList, p).exec == classify(layered, p).exec, p
+  try:
+    removeFile(tmp)
+  except OSError:
+    discard
+  echo "PASS: test_compose_layer_keeps_skip_default"
+
+proc test_compose_onto_empty_chain_opens_it() {.raises: [].} =
+  # An empty chain filters nothing; the first filter composed onto it
+  # opens the chain, so it must state both defaults.
+  let empty = ensureOk(compileFilters(@[]), "empty chain")
+  doAssert empty.sources.len == 0
+  doAssert classify(empty, "/anything").exec == eaTrace
+  let r = composeFilters(empty, @[fixtureDir() / "override.toml"])
+  doAssert r.isErr, "a rules-only filter cannot open a chain"
+  doAssert r.error.contains("first filter"), "error: " & r.error
+  let opened = ensureOk(composeFiltersInline(empty, skipByDefaultToml,
+                                             "<first>"), "opens the chain")
+  doAssert opened.defaultExec == eaSkip
+  echo "PASS: test_compose_onto_empty_chain_opens_it"
+
+proc test_compose_error_names_the_layer() {.raises: [].} =
+  let base = ensureOk(compileFiltersInline(skipByDefaultToml, "<base>"), "base")
+  let r = composeFilters(base, @[fixtureDir() / "bad_syntax.toml"])
+  doAssert r.isErr
+  doAssert r.error.contains("bad_syntax.toml"), "error: " & r.error
+  let missing = composeFilters(base, @["/this/path/does/not/exist.toml"])
+  doAssert missing.isErr and missing.error.contains("failed to read")
+  echo "PASS: test_compose_error_names_the_layer"
+
+proc test_rule_value_default_composes() {.raises: [].} =
+  # `value_default` composes like `exec`: a matching rule that states it
+  # replaces the value default, one that omits it or writes "inherit"
+  # keeps it, and none of this touches the execution policy.
+  let toml = """
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:regex:app\\..*"
+value_default = "redact"
+
+[[scope.rules]]
+selector = "pkg:literal:app.audit"
+exec = "trace"
+value_default = "allow"
+
+[[scope.rules]]
+selector = "pkg:literal:app.cache"
+exec = "skip"
+value_default = "inherit"
+"""
+  let c = ensureOk(compileFiltersInline(toml, "<values>"), "value defaults")
+  let payments = classify(c, "app.payments")
+  doAssert payments.exec == eaTrace and payments.valueDefault == vaRedact
+  doAssert payments.matchedRuleSource == "",
+    "a rule without exec does not decide the execution policy"
+  let audit = classify(c, "app.audit")
+  doAssert audit.exec == eaTrace and audit.valueDefault == vaAllow
+  doAssert audit.matchedRuleSource.startsWith("<values>:")
+  let cache = classify(c, "app.cache")
+  doAssert cache.exec == eaSkip and cache.valueDefault == vaRedact
+  let other = classify(c, "lib.other")
+  doAssert other.exec == eaTrace and other.valueDefault == vaAllow
+  echo "PASS: test_rule_value_default_composes"
 
 # ---------------------------------------------------------------------------
 # 5. Validation
@@ -277,6 +516,7 @@ proc test_unknown_selector_kind_in_toml() {.raises: [].} =
   let toml = """
 [scope]
 default_exec = "trace"
+default_value_action = "allow"
 
 [[scope.rules]]
 selector = "notakind:foo"
@@ -292,6 +532,7 @@ proc test_unknown_exec_action() {.raises: [].} =
   let toml = """
 [scope]
 default_exec = "tracelol"
+default_value_action = "allow"
 """
   let r = compileFiltersInline(toml, "<bad>")
   doAssert r.isErr
@@ -307,6 +548,10 @@ proc test_version_too_new() {.raises: [].} =
 
 proc test_missing_selector_field() {.raises: [].} =
   let toml = """
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
 [[scope.rules]]
 exec = "skip"
 """
@@ -314,16 +559,6 @@ exec = "skip"
   doAssert r.isErr
   doAssert r.error.contains("missing 'selector'")
   echo "PASS: test_missing_selector_field"
-
-proc test_missing_exec_field() {.raises: [].} =
-  let toml = """
-[[scope.rules]]
-selector = "file:foo"
-"""
-  let r = compileFiltersInline(toml, "<bad>")
-  doAssert r.isErr
-  doAssert r.error.contains("missing 'exec'")
-  echo "PASS: test_missing_exec_field"
 
 proc test_tier2_in_scope_rules_warns_and_skips() {.raises: [].} =
   let p = fixtureDir() / "with_tier2.toml"
@@ -463,13 +698,22 @@ proc main() {.raises: [].} =
   test_chain_composition_via_files()
   test_crlf_blank_lines()
 
+  # Omitted keys, "inherit", the first filter's defaults
+  test_rule_without_exec_keeps_composed_exec()
+  test_rule_exec_inherit_keeps_composed_exec()
+  test_first_filter_must_state_both_defaults()
+  test_later_filter_keeps_omitted_and_inherited_defaults()
+  test_compose_layer_keeps_skip_default()
+  test_compose_onto_empty_chain_opens_it()
+  test_compose_error_names_the_layer()
+  test_rule_value_default_composes()
+
   # Validation
   test_bad_toml_returns_err()
   test_unknown_selector_kind_in_toml()
   test_unknown_exec_action()
   test_version_too_new()
   test_missing_selector_field()
-  test_missing_exec_field()
   test_tier2_in_scope_rules_warns_and_skips()
   test_missing_file_returns_err()
 
