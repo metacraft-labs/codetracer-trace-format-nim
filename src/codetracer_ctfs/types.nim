@@ -5,6 +5,7 @@ when defined(nimPreviewSlimSystem):
 
 ## CTFS type definitions, constants, and low-level helpers.
 
+import std/tables
 import stew/endians2
 import ./live_page
 export endians2
@@ -181,8 +182,57 @@ type
     writePos*: uint64       ## Current write position within the file
     dataBlockCount*: uint64 ## Number of full data blocks written
 
+  BlockCache* = ref object
+    ## The blocks of a streaming container that lie past its root region and
+    ## are held in memory (`ctfs-container.md` §6: the file is the
+    ## container). A streaming writer keeps only what it may still touch: a
+    ## block written since the last publication (`Ctfs.dirtyMark`), a block
+    ## whose last change has not reached the file yet, and up to `capacity`
+    ## others, the most recently used. Any other block is dropped once the
+    ## file holds it, and read back from the file when it is touched again —
+    ## so the writer's memory does not grow with the container.
+    ##
+    ## A `ref`, so that a reader of a `Ctfs` it may not modify (`readPtr`,
+    ## `lookupDataBlock`) can still bring a block back into memory.
+    capacity*: int
+      ## Blocks kept resident beyond those that must be: the clean ones.
+    index*: Table[uint64, int]
+      ## Block number to slot.
+    slots*: seq[seq[byte]]
+      ## A slot's bytes: one block, or empty when its memory was released.
+    owner*: seq[uint64]
+      ## The block a slot holds; 0 (block 0 is root region) when it is free.
+    lastUse*: seq[uint64]
+    pendLo*, pendHi*: seq[int]
+      ## The bytes of the slot's block changed since they were last handed to
+      ## the operating system or marked dirty (`markDirty`): `[pendLo,
+      ## pendHi)` within the block, empty when `pendHi == 0`. Such a block is
+      ## the only copy of those bytes, so it is never dropped.
+    free*: seq[int]
+    tick*: uint64
+    evictAt*: int
+      ## The resident count at which the next eviction pass runs: passes are
+      ## spaced so that a cache full of blocks it may not drop is not scanned
+      ## at every new block.
+    spillAt*: int
+      ## The dirty-block count at which the blocks written since the last
+      ## publication are handed to the file without waiting for it
+      ## (`spillDirtyBlocks`), so a writer that publishes rarely still holds a
+      ## bounded number of them.
+    readFailure*: string
+      ## The first block the writer could not read back from its file.
+    loads*: int
+      ## Blocks read back from the file: a test's measure that dropped blocks
+      ## come back.
+
   Ctfs* = object
-    data*: seq[byte]        ## In-memory container data
+    data*: seq[byte]
+      ## The in-memory container image. Built in memory: the whole image.
+      ## Streaming (`cache` set): the root region alone; every block after it
+      ## is in `cache` or in the file only, and is reached through the image
+      ## accessors (`imageRead`, `imageWrite`, ...), never through `data`.
+    cache*: BlockCache
+      ## Streaming only: the blocks past the root region the writer holds.
     blockSize*: uint32
     maxRootEntries*: uint32
     nextFreeBlock*: uint64  ## Next block to allocate

@@ -139,7 +139,7 @@ proc readMember*(c: Ctfs, m: KMember, memberOff: uint64, n: int): Result[seq[byt
     let off = memberOff + uint64(done)
     let at = ? c.imageOffset(m, off)
     let k = min(n - done, bs - int(off mod uint64(bs)))
-    copyMem(addr outp[done], unsafeAddr c.data[at], k)
+    c.imageRead(at, addr outp[done], k)
     done += k
   ok(outp)
 
@@ -268,9 +268,12 @@ proc planItems*(c: Ctfs, p: SealPlan): seq[SealItem] =
         var item = SealItem(kind: sikEntry, entry: e.slot, name: name,
           size: size, mapBlock: mapBlock, fromSize: fromSize, replace: replace)
         if size > fromSize:
-          let all = readMemberBytes(c.data, name, size, mapBlock, c.blockSize)
-          if all.isOk:
-            item.bytes = all.get()[int(fromSize) ..< int(size)]
+          if c.cache != nil:
+            item.bytes = c.memberImageBytes(mapBlock, fromSize, size)
+          else:
+            let all = readMemberBytes(c.data, name, size, mapBlock, c.blockSize)
+            if all.isOk:
+              item.bytes = all.get()[int(fromSize) ..< int(size)]
         result.add item
     of sokInPlace:
       if op.hasItem: result.add op.item
@@ -312,9 +315,12 @@ proc executeSeal*(c: var Ctfs, p: SealPlan): Result[void, string] =
           if c.fileRoot.len < off + 24: c.fileRoot.setLen(off + 24)
           for k in 0 ..< 24: c.fileRoot[off + k] = e.bytes[k]
     of sokInPlace:
-      copyMem(addr c.data[op.at], unsafeAddr op.bytes[0], op.bytes.len)
-      if c.streaming and not c.handBytesToOs(op.at, op.bytes):
-        c.markDirty(op.at, op.bytes.len)
+      c.imageWrite(op.at, op.bytes)
+      if c.streaming:
+        if c.handBytesToOs(op.at, op.bytes):
+          c.handedOver(op.at, op.bytes.len)
+        else:
+          c.markDirty(op.at, op.bytes.len)
     of sokMirror:
       if c.page != nil:
         if op.order.len > 0: c.page.publishWordsOrdered(op.seqOff, op.words, op.order)

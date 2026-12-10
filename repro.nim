@@ -248,6 +248,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_write_null_data_block.nim", binary: "build/test-bin/test_write_null_data_block"),
   TestSpec(source: "tests/test_trace_reader_null_mapping_root.nim", binary: "build/test-bin/test_trace_reader_null_mapping_root"),
   TestSpec(source: "tests/test_streaming.nim", binary: "build/test-bin/test_streaming"),
+  TestSpec(source: "tests/test_streaming_writer_memory_is_bounded.nim", binary: "build/test-bin/test_streaming_writer_memory_is_bounded"),
   TestSpec(source: "tests/test_live_page_torn.nim", binary: "build/test-bin/test_live_page_torn"),
   TestSpec(source: "tests/test_live_page_lifetime.nim", binary: "build/test-bin/test_live_page_lifetime"),
   TestSpec(source: "tests/test_live_page_sweep.nim", binary: "build/test-bin/test_live_page_sweep"),

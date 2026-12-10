@@ -119,8 +119,9 @@ proc test_closeCtfs_reports_failed_final_flush() =
     var c = setup createCtfsStreaming(path, BlockSize)
     var f = setup c.addFile("a.dat")
     setup c.writeToFile(f, payload(4000))
-    if c.data.len != probe.data.len or fileLen(path) > limit:
-      echo "  child: image of ", c.data.len, " bytes, ", fileLen(path),
+    # Streaming, `data` is the root region alone; `imageLen` is the image.
+    if c.imageLen() != probe.data.len or fileLen(path) > limit:
+      echo "  child: image of ", c.imageLen(), " bytes, ", fileLen(path),
         " already on disk; limit ", limit
       exitnow(2)
     limitFileSize(limit)

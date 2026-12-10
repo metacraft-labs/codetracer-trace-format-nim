@@ -113,6 +113,17 @@ choice the sibling Nim repos `io-mon`, `nim-stackable-hooks` and
 
 - `src/codetracer_ctfs.nim` — the CTFS container (Base40 filenames, multi-level
   block mapping, streaming writes, COW B-tree, sub-block pool).
+- **A streaming container does not hold its image in memory.** Its
+  `Ctfs.data` is the root region alone; every other block is in
+  `Ctfs.cache` (the blocks the writer may still touch, plus at most 1 MiB of
+  recently used ones) or in the file only, read back on demand. Code that
+  touches a block past the root region goes through the image accessors in
+  `block_mapping.nim` (`imageRead`, `imageWrite`, `imageU64`,
+  `setImageU64`, `readPtr`, `writePtr`), never `c.data[...]`, and hands
+  what it changed to the file (`flushBlockRange`/`flushBlock`): a change that
+  is never handed over pins its block in memory. A container built in memory
+  is unaffected: there `data` is the whole image.
+  `tests/test_streaming_writer_memory_is_bounded.nim` pins the bound.
 - `src/codetracer_ctfs/container_append.nim` — adding an internal file to a
   container that has **already been closed** (`CTFS-Binary-Format.md` §5d).
   Distinct from `container.nim`'s `addFile`/`writeToFile`, which run mid-write.

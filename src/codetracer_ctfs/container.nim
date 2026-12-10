@@ -143,7 +143,7 @@ proc growRootDirectory*(c: var Ctfs): Result[void, string] =
   let allocatedEnd = c.nextFreeBlock
   for b in oldRoot ..< min(newRoot, allocatedEnd):
     let nb = c.allocBlock()
-    copyMem(addr c.data[c.blockOffset(nb)], addr c.data[c.blockOffset(b)], int(bs))
+    c.copyBlock(b, nb)
     moved[b] = nb
     copies.add nb
   if allocatedEnd < newRoot:
@@ -172,6 +172,12 @@ proc growRootDirectory*(c: var Ctfs): Result[void, string] =
   #    then publish the larger directory.
   let entriesEnd = c.fileEntryOffset(int(c.maxRootEntries))
   let regionEnd = int(newRoot * bs)
+  if c.cache != nil:
+    # Streaming, `data` is the root region alone: it takes the new blocks
+    # over from the cache, whose copies of them are now stale.
+    c.dropCachedBlocks(oldRoot, newRoot - 1'u64)
+    if c.data.len < regionEnd:
+      c.data.setLen(regionEnd)
   for k in entriesEnd ..< regionEnd:
     c.data[k] = 0
   c.maxRootEntries = uint32(newMax)
@@ -251,6 +257,32 @@ proc resolveFileBlock*(c: Ctfs, mapBlock: uint64, blockIndex: uint64): uint64 =
     return (if blockIndex == 0: directDataBlock(mapBlock) else: 0)
   c.lookupDataBlock(mapBlock, blockIndex)
 
+proc memberImageBytes*(c: Ctfs, mapBlock: uint64, fromOff, toOff: uint64): seq[byte] =
+  ## Bytes `[fromOff, toOff)` of the member whose entry carries `mapBlock`,
+  ## as the writer's image holds them (`imageRead`: in memory, or read back
+  ## from the file). Empty when a block does not resolve.
+  let bs = uint64(c.blockSize)
+  if toOff <= fromOff:
+    return @[]
+  result = newSeq[byte](int(toOff - fromOff))
+  var pos = fromOff
+  while pos < toOff:
+    let b = c.resolveFileBlock(mapBlock, pos div bs)
+    if b == 0'u64 or b >= c.nextFreeBlock:
+      return @[]
+    let k = min(bs - pos mod bs, toOff - pos)
+    c.imageRead(c.blockOffset(b) + int(pos mod bs),
+                addr result[int(pos - fromOff)], int(k))
+    pos += k
+
+proc imageSnapshot*(c: Ctfs): seq[byte] =
+  ## The whole container image as the writer holds it: `data` built in
+  ## memory; streaming, every allocated block, read back from the file where
+  ## the writer no longer holds it.
+  if c.cache == nil:
+    return c.data
+  c.imageBytes(0, c.imageLen())
+
 proc writeToFile*(c: var Ctfs, f: var CtfsInternalFile,
                   data: openArray[byte]): Result[void, string] =
   ## Append data to an internal file (`ctfs-container.md` §5, "Appending
@@ -320,7 +352,7 @@ proc writeToFile*(c: var Ctfs, f: var CtfsInternalFile,
       if entryMap == 0: c.allocBlock()
       else: directDataBlock(entryMap)
     let start = c.blockOffset(b) + int(f.writePos)
-    copyMem(addr c.data[start], unsafeAddr data[0], data.len)
+    c.imageWrite(start, data)
     if c.streaming:
       c.flushBlockRange(start, data.len)
     if entryMap == 0:
@@ -369,12 +401,15 @@ proc writeToFile*(c: var Ctfs, f: var CtfsInternalFile,
       dataBlock = c.allocBlock()
       let insertRes = c.insertDataBlock(mapBlock, uint64(fileBlockIdx), dataBlock)
       if insertRes.isErr:
+        # Streaming, the image past the root region is the cache, and the
+        # given-back blocks leave it; in memory, `data` is cut back.
         if transition:
           c.nextFreeBlock = blocksAtStart
           c.data.setLen(bytesAtStart)
         else:
           c.nextFreeBlock = blocksBefore
           c.data.setLen(bytesBefore)
+        c.dropCachedBlocks(c.nextFreeBlock)
         return err(insertRes.error)
     else:
       # Mid-block write: look up the existing data block by navigating the chain.
@@ -407,8 +442,7 @@ proc writeToFile*(c: var Ctfs, f: var CtfsInternalFile,
     let blockStart = c.blockOffset(dataBlock)
     let space = int(c.blockSize) - offsetInBlock
     let toWrite = min(space, data.len - written)
-    copyMem(addr c.data[blockStart + offsetInBlock], unsafeAddr data[written],
-      toWrite)
+    c.imageWrite(blockStart + offsetInBlock, unsafeAddr data[written], toWrite)
 
     # Flush the bytes just written when streaming. Only those: the rest of
     # the block is either earlier payload, flushed by the call that wrote it,
@@ -459,8 +493,7 @@ proc rewriteFileContent*(c: var Ctfs, f: CtfsInternalFile,
       return err("rewriteFileContent: missing data block " & $fileBlockIdx)
     let blockStart = c.blockOffset(dataBlock)
     let toWrite = min(int(c.blockSize) - offsetInBlock, data.len - written)
-    for i in 0 ..< toWrite:
-      c.data[blockStart + offsetInBlock + i] = data[written + i]
+    c.imageWrite(blockStart + offsetInBlock, unsafeAddr data[written], toWrite)
     if c.streaming:
       c.flushBlock(dataBlock)
     written += toWrite
@@ -513,39 +546,10 @@ proc readMemberBytes*(data: openArray[byte], name: string,
 
 proc flushDirtyData*(c: var Ctfs) =
   ## Hand every block written since the last publication, outside the root
-  ## region, to the operating system: in block order, each run of consecutive
-  ## blocks in one write (`ctfs-container.md` §6, "Writer Protocol" steps 1-3,
-  ## and "Durability"). A run whose write fails stays dirty, so the next
-  ## publication writes it again. Root-region blocks are dropped from the set:
-  ## the root is published entry by entry (`publishEntry`).
-  if not (c.streaming and c.deferWrites) or c.dirtyBlocks.len == 0:
+  ## region, to the operating system (`writeDirtyBlocks`, `block_mapping.nim`).
+  if not (c.streaming and c.deferWrites):
     return
-  let rootBlocks = c.rootBlockCount()
-  c.dirtyBlocks.sort()
-  let bs = int(c.blockSize)
-  var keep: seq[uint64] = @[]
-  var i = 0
-  while i < c.dirtyBlocks.len:
-    var j = i
-    while j + 1 < c.dirtyBlocks.len and
-        c.dirtyBlocks[j + 1] == c.dirtyBlocks[j] + 1:
-      inc j
-    var first = c.dirtyBlocks[i]
-    let last = c.dirtyBlocks[j]
-    if last >= rootBlocks:
-      if first < rootBlocks:
-        first = rootBlocks
-      let off = int(first) * bs
-      let size = min(int(last + 1) * bs, c.data.len) - off
-      if size > 0 and not c.handToOs(off, size):
-        for b in first .. last: keep.add b
-    i = j + 1
-  for b in c.dirtyBlocks:
-    c.dirtyMark[int(b)] = false
-  c.dirtyBlocks.setLen(0)
-  for b in keep:
-    c.dirtyMark[int(b)] = true
-    c.dirtyBlocks.add b
+  c.writeDirtyBlocks()
 
 proc rootRegionBytes*(c: Ctfs): int =
   ## The root region's size in bytes: `root_blocks` whole blocks.
@@ -664,9 +668,12 @@ proc entryItem*(c: Ctfs, i: int, withBytes: bool): SealItem =
   result = SealItem(kind: sikEntry, entry: i, name: base40Decode(encoded),
     size: size, mapBlock: mapBlock, fromSize: fromSize, replace: replace)
   if withBytes and size > fromSize:
-    let all = readMemberBytes(c.data, result.name, size, mapBlock, c.blockSize)
-    if all.isOk:
-      result.bytes = all.get()[int(fromSize) ..< int(size)]
+    if c.cache != nil:
+      result.bytes = c.memberImageBytes(mapBlock, fromSize, size)
+    else:
+      let all = readMemberBytes(c.data, result.name, size, mapBlock, c.blockSize)
+      if all.isOk:
+        result.bytes = all.get()[int(fromSize) ..< int(size)]
 
 proc publishEntry*(c: var Ctfs, i: int): bool =
   ## Publish slot `i`: its live coordination page mirror first, then its 24
@@ -894,6 +901,8 @@ proc closeCtfs*(c: var Ctfs): Result[void, string] {.discardable.} =
   c.publish()
   c.inClose = false
   var failure = c.ioFailure
+  if failure.len == 0 and c.cache != nil and c.cache.readFailure.len > 0:
+    failure = c.cache.readFailure
   if failure.len == 0 and (c.dirtyBlocks.len > 0 or c.changedEntries().len > 0):
     failure = "the final seal left blocks or entries unwritten" &
       (if earlier.len > 0: " (earlier: " & earlier & ")" else: "")
@@ -916,8 +925,8 @@ proc isStreaming*(c: Ctfs): bool =
   c.streaming
 
 proc toBytes*(c: Ctfs): seq[byte] =
-  ## Return the raw container bytes for writing to disk.
-  c.data
+  ## Return the raw container bytes for writing to disk (`imageSnapshot`).
+  c.imageSnapshot()
 
 proc finishCtfs*(c: Ctfs): Result[seq[byte], string] =
   ## The finished container's bytes, for a container built in memory.
@@ -929,7 +938,7 @@ proc finishCtfs*(c: Ctfs): Result[seq[byte], string] =
   let refusal = interningSetRefusal(c)
   if refusal.len > 0:
     return err(refusal)
-  ok(c.data)
+  ok(c.imageSnapshot())
 
 proc writeCtfsToFile*(c: Ctfs, path: string): Result[void, string] =
   ## Write the CTFS container to a file on disk. A container that carries
@@ -938,7 +947,9 @@ proc writeCtfsToFile*(c: Ctfs, path: string): Result[void, string] =
   let refusal = interningSetRefusal(c)
   if refusal.len > 0:
     return err(refusal)
-  let written = writeFileChecked(path, c.data)
+  let written =
+    if c.cache == nil: writeFileChecked(path, c.data)
+    else: writeFileChecked(path, c.imageSnapshot())
   if written.isErr:
     return err("failed to write CTFS file: " & written.error)
   ok()

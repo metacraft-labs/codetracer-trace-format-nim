@@ -63,6 +63,10 @@ task test, "Run all tests":
   # stream. -d:release because one fixture is a 512-block two-level file.
   exec "nim c -r -d:release tests/test_write_null_data_block.nim"
   exec "nim c -r tests/test_streaming.nim"
+  # A streaming writer's memory does not grow with its container: the file
+  # holds the blocks, the writer only those it may still touch. -d:release
+  # because it writes tens of megabytes through several containers.
+  exec "nim c -r -d:release tests/test_streaming_writer_memory_is_bounded.nim"
   # The live coordination page (`ctfs-container.md` §6): its seqlock against a
   # hostile byte-splitting writer, and its lifetime (create, attach, close,
   # a killed writer's page reaped, another file's identity refused).

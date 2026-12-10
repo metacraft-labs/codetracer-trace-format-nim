@@ -49,7 +49,7 @@ proc appendStream*(c: var Ctfs, s: var KStream, data: openArray[byte],
   if newSize <= bs and (s.mapBlock == 0 or isDirectMapBlock(s.mapBlock)):
     let b = if s.mapBlock == 0: c.allocBlock() else: directDataBlock(s.mapBlock)
     let start = c.blockOffset(b) + int(s.size)
-    copyMem(addr c.data[start], unsafeAddr data[0], data.len)
+    c.imageWrite(start, data)
     if c.streaming: c.flushBlockRange(start, data.len)
     s.mapBlock = CtfsDirect or b
     s.size = newSize
@@ -77,7 +77,7 @@ proc appendStream*(c: var Ctfs, s: var KStream, data: openArray[byte],
         ", which no stream may name")
     let start = c.blockOffset(b) + within
     let k = min(int(bs) - within, data.len - written)
-    copyMem(addr c.data[start], unsafeAddr data[written], k)
+    c.imageWrite(start, unsafeAddr data[written], k)
     if c.streaming: c.flushBlockRange(start, k)
     written += k
     pos += uint64(k)

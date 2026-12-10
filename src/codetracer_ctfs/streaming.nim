@@ -56,6 +56,9 @@ proc createCtfsStreaming*(path: string, blockSize: uint32 = DefaultBlockSize,
     c.page = page.get()
   c.streamPath = path
   c.streaming = true
+  # The file holds the container; the writer keeps the root region in `data`
+  # and only the other blocks it may still touch in `cache`.
+  c.cache = newBlockCache(blockSize)
   c.deferWrites = true
   let n = c.rootRegionBytes()
   if not c.handToOs(0, n):
