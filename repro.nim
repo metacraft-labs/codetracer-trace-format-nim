@@ -236,6 +236,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_profile_threshold_choice.nim", binary: "build/test-bin/test_profile_threshold_choice"),
   TestSpec(source: "tests/test_step_encoding_rule.nim", binary: "build/test-bin/test_step_encoding_rule"),
   TestSpec(source: "tests/test_step_map_v2.nim", binary: "build/test-bin/test_step_map_v2"),
+  TestSpec(source: "tests/test_step_map_bounded_by_steps.nim", binary: "build/test-bin/test_step_map_bounded_by_steps", extraPaths: @["tests"]),
   TestSpec(source: "tests/test_durability_publishes_sealed_chunks.nim", binary: "build/test-bin/test_durability_publishes_sealed_chunks"),
   # M61/M61b integrity hardening: the write-side null-mapping guards and the
   # duplicate-name rejection ported from the native-recorder fork.

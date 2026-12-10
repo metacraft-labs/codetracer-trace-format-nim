@@ -47,7 +47,7 @@ proc main() =
 
   # --- the Nim answers -----------------------------------------------------
   let data = readCtfsFromFile(bundle).get()
-  var map = openStepMap(readInternalFile(data, StepMapFileName).get()).get()
+  var map = openStepMapIn(data).get()
   let expected = [
     (a, 0'u64, @[0'i64, 1, 2, 7]),   # line 0 is line 1: the steps registered at
     (a, 1'u64, @[0'i64, 1, 2, 7]),   # either, in step order

@@ -38,11 +38,7 @@ import codetracer_trace_writer/[multi_stream_writer, new_trace_reader,
   step_map_builder, span_stream, compact_profile]
 import native_decoder
 import ct_print_binary
-
-when defined(windows):
-  import std/winlean
-else:
-  import std/posix
+import peak_resident_memory
 
 const
   Declared = 64'u64 shl 30
@@ -64,45 +60,6 @@ proc check(cond: bool, what: string) =
   else:
     failures.add(what)
     echo "FAIL: ", what
-
-# ---------------------------------------------------------------------------
-# Peak resident memory of this process
-# ---------------------------------------------------------------------------
-
-when defined(windows):
-  type ProcessMemoryCountersEx = object
-    ## `PROCESS_MEMORY_COUNTERS_EX`, as `test_ct_print_full_streams.nim`
-    ## declares it.
-    cb: uint32
-    pageFaultCount: uint32
-    peakWorkingSetSize: uint
-    workingSetSize: uint
-    quotaPeakPagedPoolUsage: uint
-    quotaPagedPoolUsage: uint
-    quotaPeakNonPagedPoolUsage: uint
-    quotaNonPagedPoolUsage: uint
-    pagefileUsage: uint
-    peakPagefileUsage: uint
-    privateUsage: uint
-
-  proc k32GetProcessMemoryInfo(process: Handle,
-      counters: ptr ProcessMemoryCountersEx, cb: uint32): WINBOOL
-    {.stdcall, dynlib: "kernel32", importc: "K32GetProcessMemoryInfo".}
-
-proc peakResidentBytes(): int64 =
-  ## This process's peak resident memory, from the system's own high-water
-  ## mark: `ru_maxrss` (KiB on Linux, bytes on macOS), or on Windows the
-  ## larger of the peak working set and the peak private commit.
-  when defined(windows):
-    var c: ProcessMemoryCountersEx
-    c.cb = uint32(sizeof(c))
-    doAssert k32GetProcessMemoryInfo(getCurrentProcess(), addr c, c.cb) != 0
-    int64(max(c.peakWorkingSetSize, c.peakPagefileUsage))
-  else:
-    var ru: Rusage
-    doAssert getrusage(RUSAGE_SELF, addr ru) == 0
-    when defined(macosx): int64(ru.ru_maxrss)
-    else: int64(ru.ru_maxrss) * 1024
 
 # ---------------------------------------------------------------------------
 # The damaged frame, and containers to put it in

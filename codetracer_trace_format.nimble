@@ -365,6 +365,9 @@ task test, "Run all tests":
   # content size checked against the limit the reader states before a buffer
   # is sized from it; a frame that declares more is refused by name.
   exec "nim c -r -d:release -p:src -p:tests tests/test_frame_content_limit.nim"
+  # A step map's step_count and step ids are bounded by the records steps.idx
+  # says steps.dat holds; a run's repeat cannot expand the map past them.
+  exec "nim c -r -d:release -p:src -p:tests tests/test_step_map_bounded_by_steps.nim"
   exec "nim c -r -p:src tests/test_partial_trace_cache.nim"
   # A file-backed cache writes a .ctp whose blocks.dat slots and
   # (remote_block, slot) presence.idx another reader can use.

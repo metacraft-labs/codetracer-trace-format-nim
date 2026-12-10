@@ -58,6 +58,7 @@ import ../codetracer_ctfs/container
 import ../codetracer_ctfs/compact
 import ../codetracer_ctfs/types
 import ./varint
+import ./exec_stream
 
 export results
 
@@ -239,6 +240,10 @@ type
     pathCount*: uint32
     lineCount*: uint32
     stepCount*: uint64
+    stepRecords*: uint64
+      ## The records `steps.idx` says `steps.dat` holds: no step id of the
+      ## map reaches it, and `stepCount` is at most it
+      ## (`internal-files.md` §"`step-map.ns`", "Reading").
     stored: bool
       ## Chunks are stored as their content, not as zstd frames: the map is a
       ## member of a compact container (`ctfs-container.md` §1f).
@@ -271,13 +276,21 @@ proc rdU32(d: openArray[byte], o: int): uint32 =
 proc rdU64(d: openArray[byte], o: int): uint64 =
   for i in 0 ..< 8: result = result or (uint64(d[o + i]) shl (8 * i))
 
-proc openStepMap*(data: sink seq[byte],
+proc openStepMap*(data: sink seq[byte], stepRecords: uint64,
     stored = false): Result[StepMapReader, string] =
   ## Parse a `step-map.ns` header and chunk table. Refuses any version but 2.
   ## The reader keeps `data`; pass it by its last use and it is not copied.
   ## `stored` says the chunks are their content rather than zstd frames, as
   ## in a compact container (`ctfs-container.md` §1f); `openStepMapIn` reads
   ## the member and the profile out of a container.
+  ##
+  ## `stepRecords` is the number of records `steps.idx` says `steps.dat`
+  ## holds, which bounds the map: a step id names one of those records, so a
+  ## `step_count` above it is refused here and an id at or past it when its
+  ## chunk is read (`internal-files.md` §"`step-map.ns`", "Reading"). The
+  ## bound comes from another member, so no declaration of the map's own --
+  ## a `count`, a run's `repeat` -- can make a reader expand ids past the
+  ## recording. `openStepMapIn` reads it out of the container.
   if data.len < StepMapHeaderSize:
     return err("step-map.ns: " & $data.len & " bytes, shorter than the " &
       $StepMapHeaderSize & "-byte header")
@@ -288,10 +301,13 @@ proc openStepMap*(data: sink seq[byte],
     return err("step-map.ns: version " & $version & " is not supported; " &
       "this reader reads version " & $StepMapVersion & " only")
   let n = int(rdU32(data, 6))
-  var r = StepMapReader(held: -1, stored: stored)
+  var r = StepMapReader(held: -1, stored: stored, stepRecords: stepRecords)
   r.pathCount = rdU32(data, 10)
   r.lineCount = rdU32(data, 14)
   r.stepCount = rdU64(data, 18)
+  if r.stepCount > stepRecords:
+    return err("step-map.ns: step_count " & $r.stepCount & " is beyond the " &
+      $stepRecords & " records steps.idx says steps.dat holds")
   let tableEnd = StepMapHeaderSize + n * StepMapChunkEntrySize
   if n < 0 or tableEnd > data.len:
     return err("step-map.ns: chunk table of " & $n & " entries runs past the " &
@@ -319,14 +335,32 @@ proc openStepMap*(data: sink seq[byte],
   r.data = data
   ok(r)
 
-proc openStepMap*(data: openArray[byte],
+proc openStepMap*(data: openArray[byte], stepRecords: uint64,
     stored = false): Result[StepMapReader, string] =
   ## As above, over a copy of `data`.
-  openStepMap(@data, stored)
+  openStepMap(@data, stepRecords, stored)
+
+proc stepRecordsIn(container: openArray[byte],
+    blockSize, maxEntries: uint32): Result[uint64, string] =
+  ## The records `steps.idx` says `steps.dat` holds: `chunk_size` in every
+  ## chunk but the last, and what decodes out of the last -- the count the
+  ## step stream's reader keeps. A source-reload marker occupies a record, and
+  ## a step id is a record's index, so markers are counted. A container with
+  ## no step stream holds no records.
+  if not hasInternalFile(container, "steps.idx", maxEntries) and
+      not hasInternalFile(container, "steps.dat", maxEntries):
+    return ok(0'u64)
+  let exec = initExecStreamReader(container, int(blockSize), int(maxEntries),
+    allowSourceReload = true)
+  if exec.isErr:
+    return err(StepMapFileName & ": its step ids are bounded by the records " &
+      "of steps.dat, which does not read: " & exec.unsafeError)
+  ok(exec.get().totalEvents())
 
 proc openStepMapIn*(container: openArray[byte]): Result[StepMapReader, string] =
   ## The `step-map.ns` of a container, in either profile, and stored under a
-  ## whole-file scheme or not (`ctfs-container.md` §1a).
+  ## whole-file scheme or not (`ctfs-container.md` §1a), bounded by the
+  ## records the container's `steps.idx` says its `steps.dat` holds.
   if container.len > V6CompressionOffset and container[5] == CtfsVersionV6 and
       container[V6CompressionOffset] != uint8(ord(wfcNone)):
     var image = ? reconstructImage(container)
@@ -339,7 +373,8 @@ proc openStepMapIn*(container: openArray[byte]): Result[StepMapReader, string] =
   var bytes = readInternalFile(container, StepMapFileName, blockSize, maxEntries)
   if bytes.isErr:
     return err(StepMapFileName & ": " & bytes.unsafeError)
-  openStepMap(move bytes.get(), isCompactContainer(container))
+  let records = ? stepRecordsIn(container, blockSize, maxEntries)
+  openStepMap(move bytes.get(), records, isCompactContainer(container))
 
 proc inflateChunk(r: StepMapReader, c: int,
     raw: var seq[byte]): Result[void, string] =
@@ -376,6 +411,18 @@ proc runFits(prev: int64, gap, rep: uint64): bool {.inline.} =
   let room = uint64(high(int64)) - cast[uint64](prev)
   gap <= room div rep
 
+proc runWithin(prev: int64, gap, rep, records: uint64): bool {.inline.} =
+  ## Whether a run of `rep` ids `gap` apart after `prev` ends below
+  ## `records`, the bound `steps.dat` puts on a step id: `gap * rep` is at
+  ## most `records - 1 - prev`, compared without forming the product. `prev`
+  ## is -1 or an id already found below `records`; `gap` and `rep` are at
+  ## least 1.
+  # `prev + 1`, wrapping the -1 a list starts from to 0.
+  let next = cast[uint64](prev) + 1
+  if next >= records:
+    return false
+  gap <= (records - next) div rep
+
 proc fillRun(ids: var seq[int64], at: int, prev: var int64,
     gap, rep: uint64) {.inline.} =
   ## Write a run's `rep` ids, `gap` apart after `prev`, to `ids[at ..]`, and
@@ -401,7 +448,7 @@ proc varintRefusal(c, pos: int): string =
 
 proc scanChunk(r: StepMapReader, c: int, raw: openArray[byte],
     prevKey: var StepMapKey,
-    havePrev: var bool, collect: bool,
+    havePrev: var bool, taken: var uint64, collect: bool,
     index: var StepMapIndex,
     keys: var seq[StepMapKey], starts: var seq[int]): Result[void, string] =
   ## Decode the inflated chunk `c`, checking everything the spec has a reader
@@ -409,6 +456,12 @@ proc scanChunk(r: StepMapReader, c: int, raw: openArray[byte],
   ## Without it, no step id is written, and each record's key and the
   ## position of its `count` field are appended to `keys` and `starts`: the
   ## index `lookup` answers from.
+  ##
+  ## `taken` is how many step ids the records scanned before this chunk
+  ## hold. A record's `count` is checked against what the header's
+  ## `step_count` leaves of it, and each run's ids against `stepRecords`,
+  ## before any id is written: no declaration of the map sizes a list past
+  ## the recording.
   var pos = 0
   template next(v: var uint64) =
     if not readVarint(raw, pos, v):
@@ -447,6 +500,11 @@ proc scanChunk(r: StepMapReader, c: int, raw: openArray[byte],
     next(count)
     if count == 0:
       return err(lineRefusal(path, line, " has count 0"))
+    if count > r.stepCount - taken:
+      return err(lineRefusal(path, line, " has count " & $count &
+        ", more than the " & $(r.stepCount - taken) & " step ids the " &
+        "header's step_count " & $r.stepCount & " leaves for it"))
+    taken += count
     let base = index.ids.len
     var n = 0'u64
     var prev = -1'i64
@@ -462,6 +520,10 @@ proc scanChunk(r: StepMapReader, c: int, raw: openArray[byte],
       if not runFits(prev, gap, rep):
         return err(lineRefusal(path, line,
           " has a run whose step ids pass " & $high(int64)))
+      if not runWithin(prev, gap, rep, r.stepRecords):
+        return err(lineRefusal(path, line, " has a run with gap " & $gap &
+          " and repeat " & $rep & " whose step ids reach past the " &
+          $r.stepRecords & " records steps.idx says steps.dat holds"))
       if collect:
         # Grown a run at a time: `rep` was just checked against what is left
         # of `count`.
@@ -543,20 +605,22 @@ proc loadAll*(r: StepMapReader): Result[StepMapIndex, string] =
   ## Every line's step ids, in key order. Refuses a map whose decoded counts
   ## disagree with the header.
   var index = StepMapIndex(
-    keys: newSeqOfCap[StepMapKey](int(r.lineCount)),
-    ends: newSeqOfCap[int](int(r.lineCount)),
-    # The header's count, as far as a list grown on demand would reach on
+    # The header's counts, as far as a list grown on demand would reach on
     # its own: a count larger than the map holds is refused below, after
     # the ids are read, and must not size an allocation first.
+    keys: newSeqOfCap[StepMapKey](int(min(r.lineCount, 1'u32 shl 16))),
+    ends: newSeqOfCap[int](int(min(r.lineCount, 1'u32 shl 16))),
     ids: newSeqOfCap[int64](int(min(r.stepCount, 1'u64 shl 20))))
   var prevKey = (0'u64, 0'u32)
   var havePrev = false
+  var taken = 0'u64
   var raw: seq[byte]
   var noKeys: seq[StepMapKey]
   var noStarts: seq[int]
   for c in 0 ..< r.chunks.len:
     ? r.inflateChunk(c, raw)
-    ? r.scanChunk(c, raw, prevKey, havePrev, true, index, noKeys, noStarts)
+    ? r.scanChunk(c, raw, prevKey, havePrev, taken, true, index, noKeys,
+      noStarts)
   var paths = 0'u32
   var last = high(uint64)
   for key in index.keys:
@@ -598,9 +662,10 @@ proc lookup*(r: var StepMapReader, pathId: uint64,
     ? r.inflateChunk(c, r.raw)
     var prevKey = (0'u64, 0'u32)
     var havePrev = false
+    var taken = 0'u64
     var noLines: StepMapIndex
-    let scanned = r.scanChunk(c, r.raw, prevKey, havePrev, false, noLines,
-      r.heldKeys, r.heldStarts)
+    let scanned = r.scanChunk(c, r.raw, prevKey, havePrev, taken, false,
+      noLines, r.heldKeys, r.heldStarts)
     if scanned.isErr:
       r.heldKeys.setLen(0)
       r.heldStarts.setLen(0)

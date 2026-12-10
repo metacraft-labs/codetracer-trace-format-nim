@@ -33,15 +33,22 @@ type
     ## `path_id -> (line -> ascending step_ids)`.
     byPath: Table[uint64, Table[uint32, seq[int64]]]
 
-proc parseStepMap(buf: seq[byte]): ParsedStepMap =
+proc parsedMap(r: Result[StepMapReader, string]): ParsedStepMap =
   result.byPath = initTable[uint64, Table[uint32, seq[int64]]]()
-  let r = openStepMap(buf)
   doAssert r.isOk, "step-map.ns does not open: " & r.error
   let lines = r.get().loadAll()
   doAssert lines.isOk, "step-map.ns does not decode: " & lines.error
   for ln in lines.get():
     result.byPath.mgetOrPut(ln.pathId, initTable[uint32, seq[int64]]())[
       ln.line] = ln.steps
+
+proc parseStepMap(buf: seq[byte], stepRecords: uint64): ParsedStepMap =
+  ## A map's bytes, bounded by the `stepRecords` its recording holds.
+  parsedMap(openStepMap(buf, stepRecords))
+
+proc parseStepMapIn(container: seq[byte]): ParsedStepMap =
+  ## The map of a container, bounded by its `steps.dat`.
+  parsedMap(openStepMapIn(container))
 
 # ---------------------------------------------------------------------------
 # Test 1: standalone builder serialise -> parse round-trip.
@@ -64,7 +71,7 @@ proc test_builder_round_trip() =
   doAssert b.entryCount == 3, "entryCount: " & $b.entryCount
 
   let blob = b.serialize()
-  let parsed = parseStepMap(blob)
+  let parsed = parseStepMap(blob, 103)
 
   doAssert parsed.byPath[0][10] == @[2'i64, 52, 102]
   doAssert parsed.byPath[0][11] == @[3'i64]
@@ -82,7 +89,7 @@ proc test_empty_builder() =
   doAssert b.entryCount == 0
   let blob = b.serialize()
   doAssert blob.len == 26, "empty STMP must be just the 26-byte header"
-  let parsed = parseStepMap(blob)
+  let parsed = parseStepMap(blob, 0)
   doAssert parsed.byPath.len == 0
   echo "PASS: test_empty_builder"
 
@@ -121,7 +128,7 @@ proc test_writer_emits_step_map() =
 
   let blobRes = readInternalFile(bytes, "step-map.ns")
   doAssert blobRes.isOk, "reading step-map.ns failed: " & blobRes.error
-  let parsed = parseStepMap(blobRes.get())
+  let parsed = parseStepMapIn(bytes)
 
   # Path 0 must carry exactly NumLines entries.
   doAssert parsed.byPath.hasKey(0'u64), "path 0 missing from step-map"
@@ -194,7 +201,7 @@ proc test_writer_step_map_keys_second_path() =
 
   let blobRes = readInternalFile(bytes, "step-map.ns")
   doAssert blobRes.isOk, "reading step-map.ns failed: " & blobRes.error
-  let parsed = parseStepMap(blobRes.get())
+  let parsed = parseStepMapIn(bytes)
 
   doAssert parsed.byPath.hasKey(1'u64),
     "step-map.ns registers no path 1; keys present: " &

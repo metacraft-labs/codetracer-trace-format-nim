@@ -43,7 +43,7 @@ block the_specified_line_record_bytes:
   let content = inflate(m.toOpenArray(46, m.high))
   #        dp line count (gap,rep) (gap,rep) (gap,rep)
   doAssert content == @[0'u8, 3, 5, 1, 1, 2, 3, 1, 1], $content
-  let all = openStepMap(m).get().loadAll().get()
+  let all = openStepMap(m, 8).get().loadAll().get()
   doAssert all.len == 1 and all[0].steps == @[0'i64, 2, 4, 6, 7]
   echo "PASS the_specified_line_record_bytes"
 
@@ -61,7 +61,7 @@ block keys_are_delta_coded_and_line_0_is_line_1:
   # (5,3): dp 3, line 3 (absolute after a path change), count 1, run (7,1)
   doAssert content == @[0'u8, 1, 2, 5, 2, 0, 6, 1, 6, 1, 3, 3, 1, 7, 1],
     $content
-  var r = openStepMap(m).get()
+  var r = openStepMap(m, 10).get()
   doAssert r.pathCount == 2 and r.lineCount == 3 and r.stepCount == 4
   doAssert r.lookup(2, 0).get() == @[4'i64, 9],
     "a lookup of line 0 is a lookup of line 1"
@@ -92,7 +92,7 @@ block chunks_close_after_the_record_that_reaches_64_KiB:
     let raw = inflate(m.toOpenArray(s, e - 1))
     if i + 1 < n:
       doAssert raw.len >= 65536, "chunk " & $i & " closed early at " & $raw.len
-  var r = openStepMap(m).get()
+  var r = openStepMap(m, step + 1).get()
   let all = r.loadAll().get()
   doAssert all.len == expect.len
   for ln in all:
@@ -115,7 +115,7 @@ block the_loaded_index_holds_every_id_in_one_list:
   for (path, line, step) in [(0'u64, 3'u64, 1'u64), (0, 3, 4), (0, 9, 2),
       (4, 1, 0), (4, 1, 5), (4, 1, 6)]:
     b.recordStep(path, line, step)
-  let idx = openStepMap(b.serialize()).get().loadAll().get()
+  let idx = openStepMap(b.serialize(), 7).get().loadAll().get()
   doAssert idx.len == 3
   doAssert idx.ids == @[1'i64, 4, 2, 0, 5, 6]
   doAssert (idx.pathId(2), idx.line(2)) == (4'u64, 1'u32)
@@ -132,7 +132,7 @@ block an_empty_map_is_the_header_alone:
   let m = initStepMapBuilder().serialize()
   doAssert m.len == 26
   doAssert rdU32(m, 6) == 0 and rdU32(m, 10) == 0 and rdU64(m, 18) == 0
-  doAssert openStepMap(m).get().loadAll().get().len == 0
+  doAssert openStepMap(m, 0).get().loadAll().get().len == 0
   echo "PASS an_empty_map_is_the_header_alone"
 
 block readers_refuse_damaged_maps:
@@ -142,15 +142,15 @@ block readers_refuse_damaged_maps:
   var m = b.serialize()
   var v1 = m
   v1[4] = 1
-  let rv = openStepMap(v1)
+  let rv = openStepMap(v1, 5)
   doAssert rv.isErr and "version 1" in rv.error, $rv
   var badCount = m
   badCount[18] = 4    # header says 4 steps, the lists hold 3
-  let rc = openStepMap(badCount).get().loadAll()
+  let rc = openStepMap(badCount, 5).get().loadAll()
   doAssert rc.isErr and "header" in rc.error, $rc
   var badKey = m
   badKey[42] = 9      # chunk table says the first line is 9, the record 3
-  let rk = openStepMap(badKey).get().loadAll()
+  let rk = openStepMap(badKey, 5).get().loadAll()
   doAssert rk.isErr and "table key" in rk.error, $rk
   echo "PASS readers_refuse_damaged_maps"
 
@@ -171,7 +171,7 @@ block a_lookup_checks_its_whole_chunk:
   m.put(2, 4); m.put(2, 8)
   m.put(0, 8); m.put(0, 8); m.put(3, 4)
   m.add(frame)
-  var r = openStepMap(m).get()
+  var r = openStepMap(m, 2).get()
   let first = r.lookup(0, 3)
   doAssert first.isErr and "gap 0" in first.error, $first
   doAssert r.lookup(0, 3).isErr, "a refused chunk is not held"
@@ -185,8 +185,9 @@ block the_writer_keys_exec_record_ids_and_line_0_as_1:
   doAssert w.registerStep(0, 1, []).isOk          # record 2
   doAssert w.registerStep(0, 4, []).isOk          # record 3
   doAssert w.close().isOk
-  let m = readInternalFile(w.toBytes(), "step-map.ns").get()
-  var r = openStepMap(m).get()
+  # Through the container: the bound is the 4 records of its steps.dat.
+  var r = openStepMapIn(w.toBytes()).get()
+  doAssert r.stepRecords == 4, $r.stepRecords
   doAssert r.lookup(0, 1).get() == @[0'i64, 2], $r.lookup(0, 1).get()
   doAssert r.lookup(0, 4).get() == @[3'i64]
   echo "PASS the_writer_keys_exec_record_ids_and_line_0_as_1"
@@ -227,28 +228,32 @@ block step_ids_past_int64_are_refused:
     result.add(frame)
 
   const top = 1'u64 shl 63            # the gap from -1 to high(int64)
+  # No recording stands behind these maps: they are bounded by the most
+  # records a `steps.idx` could state, so the refusal is the int64 one.
+  const unbounded = high(uint64)
   let atTop = mapOf([(3'u32, @[(top, 1'u64)])])
-  doAssert openStepMap(atTop).get().loadAll().get()[0].steps == @[high(int64)]
-  var r = openStepMap(atTop).get()
+  doAssert openStepMap(atTop, unbounded).get().loadAll().get()[0].steps ==
+    @[high(int64)]
+  var r = openStepMap(atTop, unbounded).get()
   doAssert r.lookup(0, 3).get() == @[high(int64)]
   let runToTop = mapOf([(3'u32, @[(1'u64, 5'u64), (top - 5, 1'u64)])])
-  doAssert openStepMap(runToTop).get().loadAll().get()[0].steps ==
+  doAssert openStepMap(runToTop, unbounded).get().loadAll().get()[0].steps ==
     @[0'i64, 1, 2, 3, 4, high(int64)]
 
   for (what, m) in [
       ("one past", mapOf([(3'u32, @[(top, 1'u64), (1'u64, 1'u64)])])),
       ("a run past", mapOf([(3'u32, @[(1'u64 shl 61, 5'u64)])])),
       ("a product past 2^64", mapOf([(3'u32, @[(1'u64 shl 62, 4'u64)])]))]:
-    let all = openStepMap(m).get().loadAll()
+    let all = openStepMap(m, unbounded).get().loadAll()
     doAssert all.isErr and "pass" in all.error, what & ": " & $all
-    var lr = openStepMap(m).get()
+    var lr = openStepMap(m, unbounded).get()
     let one = lr.lookup(0, 3)
     doAssert one.isErr and "pass" in one.error, what & ": " & $one
 
   # Line 3 passes; a lookup of line 4 steps over it and is refused.
   let over = mapOf([(3'u32, @[(top, 1'u64), (1'u64, 1'u64)]),
     (4'u32, @[(1'u64, 1'u64)])])
-  var lo = openStepMap(over).get()
+  var lo = openStepMap(over, unbounded).get()
   let four = lo.lookup(0, 4)
   doAssert four.isErr and "pass" in four.error, $four
   echo "PASS step_ids_past_int64_are_refused"
