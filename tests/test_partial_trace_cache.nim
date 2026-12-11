@@ -3,7 +3,7 @@
 ## Tests for partial trace cache (.ctp) implementation.
 
 import results
-import std/sets
+import std/[sets, strutils]
 import codetracer_ctfs/partial_trace_cache
 
 proc test_ctp_fetch_on_miss() {.raises: [].} =
@@ -196,6 +196,28 @@ proc test_ctp_name_classification() {.raises: [].} =
 
   doAssert isEvictableFileName("steps.dat")
   doAssert not isEvictableFileName("meta.dat")
+
+  # Every read of a trace needs these, so their blocks are kept: the data
+  # halves of the interning tables (each a `.dat` + `.off` pair), the bundled
+  # debug binary `debug.dat`, and the portable payload's bundled binaries
+  # (`b/`) and debug files (`d/`), raw or as a compressed pair, and the
+  # bundled-file family's record member. A `.dat` suffix decides nothing on
+  # its own: the data streams are `.dat` members too, and stay evictable.
+  const permanent = [
+    "paths.dat", "funcs.dat", "types.dat", "varnames.dat", "markers.dat",
+    "srcviews.dat", "debug.dat", "b/0001", "b/0001.bin", "b/0002.bzd",
+    "b/0002.bzi", "d/0001", "d/0001.bin", "bundle.rec"]
+  const evictable = [
+    "steps.dat", "values.dat", "calls.dat", "events.dat", "spans.dat",
+    "eventlog.dat"]
+  var wrong: seq[string]
+  for name in permanent:
+    if not isPermanentFileName(name) or isEvictableFileName(name):
+      wrong.add name & " (evictable, should be permanent)"
+  for name in evictable:
+    if isPermanentFileName(name) or not isEvictableFileName(name):
+      wrong.add name & " (permanent, should be evictable)"
+  doAssert wrong.len == 0, "misclassified: " & wrong.join(", ")
 
   echo "PASS: test_ctp_name_classification"
 
