@@ -139,9 +139,9 @@ type
     # a VM reload.
     pathVersionOrdinals: seq[uint64]
     # `pathhash.dat` (`internal-files.md` §"`pathhash.dat` — source content
-    # hashes"): the member's bytes, one 17-byte record per path id, checked at
-    # open to hold exactly as many records as `paths.dat`. Empty, with
-    # `hasPathHashes` false, on a trace without the member.
+    # hashes"): the member's bytes, 17-byte records in path-id order, checked
+    # at open to be whole records. Empty, with `hasPathHashes` false, on a
+    # trace without the member.
     pathHashBytes: seq[byte]
     hasPathHashes: bool
     # Total number of entries sharing each id's payload.  `1` for every
@@ -777,9 +777,17 @@ proc openNewTraceFromImage(image: ContainerImage,
       reader.lineCountPayloads = parsed.get().payloads
       reader.lineCounts = parsed.get().counts
 
-  # `pathhash.dat`: optional, found by presence. When it is there it must hold
-  # one record per `paths.dat` id; a trace whose counts differ is refused
-  # rather than have a hash paired with the wrong path.
+  # `pathhash.dat`: optional, found by presence. Its records are in path-id
+  # order and a writer only ever appends the next id's, so its first
+  # min(paths, records) records belong to the first path ids whatever the two
+  # counts are. They differ in a container whose writer was killed, or that is
+  # being read live, between publishing a path and publishing its hash: the
+  # root entries are published one at a time (`ctfs-container.md` §6), and
+  # `paths.dat`'s slot comes first. Such a container is read to its last
+  # published state like any other, so differing counts are not refused: a
+  # path past the last record has no hash (`pathHash` answers `none`), and a
+  # record past the last path is not used. A member that is not a whole
+  # number of records was not written by appending records, and is refused.
   if hasInternalFile(reader.image.bytes, PathHashMember, maxEntries):
     let phView = viewMember(reader.image, PathHashMember, blockSize, maxEntries)
     if phView.isErr:
@@ -788,17 +796,10 @@ proc openNewTraceFromImage(image: ContainerImage,
     if phBytes.isErr:
       return err(PathHashMember & ": " & phBytes.unsafeError)
     reader.pathHashBytes = phBytes.get()
-    let pathRecords = reader.pathReader.count()
     if reader.pathHashBytes.len mod PathHashRecordSize != 0:
       return err(PathHashMember & ": " & $reader.pathHashBytes.len &
         " bytes is not a whole number of " & $PathHashRecordSize &
         "-byte records")
-    let hashRecords = uint64(reader.pathHashBytes.len div PathHashRecordSize)
-    if hashRecords != pathRecords:
-      return err(PathHashMember & ": " & $hashRecords & " record(s) for " &
-        $pathRecords & " paths.dat record(s); the member must hold one " &
-        "record per path id, and a trace whose counts differ is refused " &
-        "rather than pair a hash with the wrong path")
     reader.hasPathHashes = true
 
   # Alternate source views (spec §"Alternate Source Views
@@ -1089,21 +1090,21 @@ proc hasPathHashes*(r: NewTraceReader): bool =
 proc pathHash*(r: NewTraceReader, id: uint64): Result[Option[PathHash], string] =
   ## The `pathhash.dat` record of path ``id`` (`internal-files.md`
   ## §"`pathhash.dat` — source content hashes"): ``none`` when the trace
-  ## carries no `pathhash.dat`, otherwise the record, whose ``kind`` is
-  ## ``PathHashKindNone`` when the writer could not read the path's content.
-  ## Neither ``none`` nor a ``kind = 0`` record matches any local file.
+  ## carries no `pathhash.dat`, or carries no record for ``id`` (a writer
+  ## killed, or a live trace read, between the path and its hash); otherwise
+  ## the record, whose ``kind`` is ``PathHashKindNone`` when the writer could
+  ## not read the path's content. Neither ``none`` nor a ``kind = 0`` record
+  ## matches any local file.
   ##
-  ## An id past the last path, and a record of a kind this reader does not
-  ## know, are errors.
-  if not r.hasPathHashes:
-    if id >= r.pathReader.count():
-      return err(PathHashMember & "[" & $id & "]: out of range (" &
-        $r.pathReader.count() & " path(s))")
+  ## An id past the last path, and a record this reader cannot use (a kind
+  ## it does not know, or ``kind = 0`` with a non-zero hash), are errors.
+  let paths = r.pathReader.count()
+  if id >= paths:
+    return err(PathHashMember & "[" & $id & "]: out of range (" & $paths &
+      " path(s))")
+  let records = uint64(r.pathHashBytes.len div PathHashRecordSize)
+  if not r.hasPathHashes or id >= records:
     return ok(none(PathHash))
-  let count = uint64(r.pathHashBytes.len div PathHashRecordSize)
-  if id >= count:
-    return err(PathHashMember & "[" & $id & "]: out of range (" & $count &
-      " record(s))")
   let rec = decodePathHash(r.pathHashBytes, int(id) * PathHashRecordSize)
   if rec.isErr:
     return err(PathHashMember & "[" & $id & "]: " & rec.unsafeError)

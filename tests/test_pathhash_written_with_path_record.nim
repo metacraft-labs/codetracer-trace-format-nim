@@ -7,12 +7,23 @@
 ## all zero when `kind = 0`. A path version gets its own record, of its own
 ## content. A trace that interns no path carries no member.
 ##
+## The writer emits the member only when asked (`enablePathHashes`), so a
+## writer that does not ask still writes the container the other
+## implementation's writer writes; the controls below hold both halves.
+##
+## Only a regular file is hashed. On POSIX the test also registers a
+## character device, a FIFO with no writer and a pipe holding unread bytes:
+## each must record `kind = 0` without blocking, and the pipe's bytes must
+## still be there for the program that was going to read them.
+##
 ## This test reads the member's raw bytes out of the container, so what it
 ## checks is the format, not this library's reader. The expected digests were
 ## computed by the reference C xxHash (v0.8.3, `XXH3_128bits` +
 ## `XXH128_canonicalFromHash`) over the exact file contents written below.
 
 import std/[os, strutils]
+when defined(posix):
+  import std/posix
 import results
 import codetracer_trace_writer/multi_stream_writer
 import codetracer_trace_writer/new_trace_reader
@@ -28,7 +39,7 @@ const
   ContentBv2_Digest = "2cceeee7f3b0a8a79520d3ef59ca347f"
   ZeroDigest = "00000000000000000000000000000000"
 
-let workDir = getTempDir() / "ctfnim-pathhash-written"
+let workDir = getTempDir() / ("ctfnim-pathhash-written-" & $getCurrentProcessId())
 
 proc check(cond: bool, msg: string) =
   if not cond:
@@ -70,6 +81,8 @@ proc test_one_record_per_path_id() =
   check(wr.isOk, "initMultiStreamWriter: " & (if wr.isErr: wr.error else: ""))
   var w = wr.get()
   check(w.enableLineCountTable().isOk, "enableLineCountTable refused")
+  let en = w.enablePathHashes()
+  check(en.isOk, "enablePathHashes: " & (if en.isErr: en.error else: ""))
 
   let idA = w.registerPath(fileA, lineCount = 1)
   check(idA.isOk, "registerPath(a.py)")
@@ -122,12 +135,74 @@ proc test_no_paths_no_member() =
   let wr = initMultiStreamWriter(workDir / "nopaths.ct", "nopaths")
   check(wr.isOk, "initMultiStreamWriter")
   var w = wr.get()
+  check(w.enablePathHashes().isOk, "enablePathHashes")
   let bytes = w.finish()
   let (_, maxEntries) = declaredGeometry(bytes)
   check(not hasInternalFile(bytes, "pathhash.dat", maxEntries),
     "a trace that interns no path must carry no pathhash.dat member")
 
+proc test_not_enabled_no_member() =
+  # Control: a writer that does not opt in writes no pathhash.dat, however
+  # many paths it interns, and cannot opt in once a path is interned.
+  createDir(workDir)
+  let file = workDir / "plain.py"
+  writeFile(file, ContentA)
+  let wr = initMultiStreamWriter(workDir / "plain.ct", "plain")
+  check(wr.isOk, "initMultiStreamWriter")
+  var w = wr.get()
+  check(w.registerPath(file).isOk, "registerPath")
+  check(w.enablePathHashes().isErr,
+    "enablePathHashes after a path was interned must be refused")
+  check(w.registerStep(0, 1, @[]).isOk, "registerStep")
+  let bytes = w.finish()
+  let (_, maxEntries) = declaredGeometry(bytes)
+  check(not hasInternalFile(bytes, "pathhash.dat", maxEntries),
+    "a writer that did not call enablePathHashes must write no pathhash.dat")
+
+when defined(posix):
+  proc test_special_files_are_not_read() =
+    discard alarm(60)   # a blocked open or read fails the test, not the run
+    createDir(workDir)
+    let fifo = workDir / "no-writer.fifo"
+    check(mkfifo(fifo.cstring, 0o600) == 0, "mkfifo")
+    var fds: array[2, cint]
+    check(pipe(fds) == 0, "pipe")
+    let script = "echo two\n"
+    check(write(fds[1], script.cstring, script.len) == script.len,
+      "write to the pipe")
+    let pipePath = "/dev/fd/" & $fds[0]
+
+    let wr = initMultiStreamWriter(workDir / "special.ct", "special")
+    check(wr.isOk, "initMultiStreamWriter")
+    var w = wr.get()
+    check(w.enablePathHashes().isOk, "enablePathHashes")
+    var ids: seq[(uint64, string)]
+    for p in ["/dev/null", "/dev/zero", fifo, pipePath]:
+      let id = w.registerPath(p)
+      check(id.isOk, "registerPath(" & p & ")")
+      ids.add((id.get(), p))
+    let bytes = w.finish()
+    discard alarm(0)
+
+    # The pipe still holds every byte the program wrote to it.
+    var buf = newString(64)
+    let n = read(fds[0], addr buf[0], buf.len)
+    check(n == script.len and buf[0 ..< n] == script,
+      "registering " & pipePath & " consumed bytes from the pipe (" & $n &
+      " of " & $script.len & " left)")
+    discard close(fds[0])
+    discard close(fds[1])
+
+    let member = pathhashMember(bytes)
+    for (id, p) in ids:
+      let off = int(id) * RecordSize
+      check(member[off] == 0'u8 and hexOf(member, off + 1, 16) == ZeroDigest,
+        p & " is not a regular file and must record kind 0 with a zero hash")
+
 test_one_record_per_path_id()
 test_no_paths_no_member()
+test_not_enabled_no_member()
+when defined(posix):
+  test_special_files_are_not_read()
 removeDir(workDir)
 echo "test_pathhash_written_with_path_record: PASS"

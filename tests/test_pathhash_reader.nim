@@ -1,9 +1,10 @@
 ## `pathhash.dat` through the library: the content a recorder passes, the
-## reader's `pathHash(id)`, and the reader's refusal of a member whose record
-## count is not the path count (`internal-files.md` §"`pathhash.dat` — source
-## content hashes").
+## reader's `pathHash(id)`, how it reads a member whose record count is not
+## the path count (the first min(paths, records) records are used, as a
+## killed or live writer leaves them), and what it refuses
+## (`internal-files.md` §"`pathhash.dat` — source content hashes").
 
-import std/[os, options]
+import std/[os, options, strutils]
 import results
 import codetracer_ctfs
 import codetracer_ctfs/fixed_record_table
@@ -13,7 +14,7 @@ import codetracer_trace_writer/new_trace_reader
 import codetracer_trace_writer/interning_table
 import codetracer_trace_writer/path_hash
 
-let workDir = getTempDir() / "ctfnim-pathhash-reader"
+let workDir = getTempDir() / ("ctfnim-pathhash-reader-" & $getCurrentProcessId())
 
 proc check(cond: bool, msg: string) =
   if not cond:
@@ -43,6 +44,7 @@ proc test_content_passed_by_the_recorder_is_what_is_hashed() =
   check(wr.isOk, "initMultiStreamWriter")
   var w = wr.get()
   check(w.enableLineCountTable().isOk, "enableLineCountTable")
+  check(w.enablePathHashes().isOk, "enablePathHashes")
   let id0 = w.registerPathWithContent(onDisk, bytesOf(ran), lineCount = 1)
   check(id0.isOk, "registerPathWithContent")
   # A virtual path, with no file at all, still gets a real hash.
@@ -80,6 +82,7 @@ proc test_reader_answers_kind_zero_and_file_hashes() =
   let wr = initMultiStreamWriter(workDir / "files.ct", "files")
   check(wr.isOk, "initMultiStreamWriter")
   var w = wr.get()
+  check(w.enablePathHashes().isOk, "enablePathHashes")
   let idFile = w.registerPath(file)
   let idGone = w.registerPath(workDir / "gone.py")
   check(idFile.isOk and idGone.isOk, "registerPath")
@@ -118,18 +121,76 @@ proc containerWith(paths: int, hashes: seq[PathHash]): seq[byte] =
     check(ctfs.append(t, encodePathHash(h)).isOk, "append hash")
   ctfs.toBytes()
 
-proc test_count_mismatch_is_refused() =
+proc test_counts_that_differ_read_as_a_prefix() =
   let one = hashSourceContent("one")
-  # Control: matching counts open.
-  check(openNewTraceFromBytes(containerWith(2, @[one, one])).isOk,
-    "two paths, two hash records must open")
-  let fewer = openNewTraceFromBytes(containerWith(2, @[one]))
-  check(fewer.isErr, "two paths with one hash record must be refused")
-  let more = openNewTraceFromBytes(containerWith(1, @[one, one]))
-  check(more.isErr, "one path with two hash records must be refused")
-  # Hashes without any path are refused too.
-  check(openNewTraceFromBytes(containerWith(0, @[one])).isErr,
-    "a hash record with no path must be refused")
+  let two = hashSourceContent("two")
+  # Equal counts: every path has its record.
+  let equal = openNewTraceFromBytes(containerWith(2, @[one, two]))
+  check(equal.isOk, "two paths, two hash records must open")
+  check(equal.get().pathHash(1).get().get() == two, "record 1")
+  # Fewer records than paths (a writer killed, or a live read, between a
+  # path and its hash): the trace opens, the paths past the last record have
+  # no hash, and the earlier ones keep theirs.
+  let fewer = openNewTraceFromBytes(containerWith(3, @[one]))
+  check(fewer.isOk, "three paths with one hash record must open: " &
+    (if fewer.isErr: fewer.error else: ""))
+  check(fewer.get().pathHash(0).get().get() == one,
+    "the first path keeps its record")
+  for id in 1'u64 .. 2'u64:
+    let h = fewer.get().pathHash(id)
+    check(h.isOk and h.get().isNone,
+      "path " & $id & " has no record and must answer none")
+  # More records than paths: the extra record names no path and is not used.
+  let more = openNewTraceFromBytes(containerWith(1, @[one, two]))
+  check(more.isOk, "one path with two hash records must open")
+  check(more.get().pathHash(0).get().get() == one, "record 0")
+  let past = more.get().pathHash(1)
+  check(past.isErr and PathHashMember in past.error,
+    "an id past the last path is an error naming pathhash.dat")
+
+proc test_partial_record_is_refused() =
+  # 18 bytes: one record and one stray byte, which no appending writer leaves.
+  var ctfs = createCtfs()
+  var tables = initTraceInterningTables(ctfs).get()
+  check(ctfs.ensurePathId(tables, "/src/a.py").isOk, "ensurePathId")
+  var f = ctfs.addFile(PathHashMember).get()
+  var raw = @(encodePathHash(hashSourceContent("x")))
+  raw.add(0'u8)
+  check(ctfs.writeToFile(f, raw).isOk, "write the member")
+  let r = openNewTraceFromBytes(ctfs.toBytes())
+  check(r.isErr and PathHashMember in r.error,
+    "a member that is not whole records must be refused, naming " &
+    "pathhash.dat: " & (if r.isErr: r.error else: "it opened"))
+
+proc test_kind_zero_with_a_hash_is_refused_by_record() =
+  var bad: array[PathHashRecordSize, byte]
+  bad[5] = 1   # kind 0, a non-zero hash byte
+  var ctfs = createCtfs()
+  var tables = initTraceInterningTables(ctfs).get()
+  check(ctfs.ensurePathId(tables, "/src/a.py").isOk, "ensurePathId")
+  var t = initFixedRecordTableWriter(ctfs, PathHashMember,
+    PathHashRecordSize).get()
+  check(ctfs.append(t, bad).isOk, "append")
+  let r = openNewTraceFromBytes(ctfs.toBytes())
+  check(r.isOk, "the trace opens")
+  let h = r.get().pathHash(0)
+  check(h.isErr and PathHashMember in h.error,
+    "kind 0 with a non-zero hash must be refused, naming pathhash.dat")
+
+proc test_shared_interning_writer_cannot_enable_hashes() =
+  # A writer interning through another producer's tables never sees the ids
+  # that producer assigns, so it cannot keep one record per path id.
+  var ctfs = createCtfs()
+  var tables = initTraceInterningTables(ctfs).get()
+  var w = initMultiStreamWriterAttached(addr ctfs, "shared",
+    sharedInterning = addr tables).get()
+  let en = w.enablePathHashes()
+  check(en.isErr, "enablePathHashes must be refused on a shared-interning writer")
+  check(w.registerPath("/src/a.py").isOk, "registerPath")
+  check(w.close().isOk, "close")
+  let (_, maxEntries) = declaredGeometry(ctfs.toBytes())
+  check(not hasInternalFile(ctfs.toBytes(), PathHashMember, maxEntries),
+    "a shared-interning writer writes no pathhash.dat")
 
 proc test_unknown_kind_is_refused_by_record() =
   var bad = hashSourceContent("x")
@@ -139,12 +200,17 @@ proc test_unknown_kind_is_refused_by_record() =
   check(r.isOk, "a well-counted member opens: " &
     (if r.isErr: r.error else: ""))
   check(r.get().pathHash(0).isOk, "a known kind answers")
-  check(r.get().pathHash(1).isErr, "an unknown kind is refused, not guessed")
+  let unknown = r.get().pathHash(1)
+  check(unknown.isErr and PathHashMember in unknown.error,
+    "an unknown kind is refused, not guessed, naming pathhash.dat")
 
 test_content_passed_by_the_recorder_is_what_is_hashed()
 test_reader_answers_kind_zero_and_file_hashes()
 test_trace_without_member_has_no_hash()
-test_count_mismatch_is_refused()
+test_counts_that_differ_read_as_a_prefix()
+test_partial_record_is_refused()
+test_kind_zero_with_a_hash_is_refused_by_record()
+test_shared_interning_writer_cannot_enable_hashes()
 test_unknown_kind_is_refused_by_record()
 removeDir(workDir)
 echo "test_pathhash_reader: PASS"

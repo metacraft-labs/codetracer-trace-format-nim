@@ -254,13 +254,26 @@ type
       ## Zero for every recorder that never reloads, which is what keeps
       ## the container at ``meta.dat`` schema version 4 and byte-identical
       ## to what this writer produced before GDH-M2.
+    pathHashesEnabled: bool
+      ## Set by ``enablePathHashes``.  Off by default: a writer that does not
+      ## opt in writes no ``pathhash.dat`` and its container is byte-identical
+      ## to what it wrote before the member existed, which the other
+      ## implementation's writer must still match byte for byte.
     pathHashes: FixedRecordTableWriter
       ## ``pathhash.dat`` — one 17-byte content-hash record per ``paths.dat``
       ## id (``internal-files.md`` §"`pathhash.dat` — source content
-      ## hashes"), appended right after the path's own record by
-      ## ``appendPathHash``.  Created LAZILY at the first path, so a trace
-      ## that interns no path carries no member.
+      ## hashes"), appended by ``appendPathHash`` right after the path's own
+      ## bookkeeping.  Created at the first path registration after
+      ## ``enablePathHashes``, before that path is interned, so a trace that
+      ## interns no path carries no member.
     hasPathHashes: bool
+      ## True once ``pathhash.dat`` has been added to the container.
+    pathHashFailure: string
+      ## Why ``pathhash.dat`` stopped being written, or "" while it is being
+      ## written.  The member is best-effort: a creation or append that fails
+      ## stops it (its records stay a prefix of the path ids, which readers
+      ## accept) and the path registration itself still succeeds, so a
+      ## recording never loses its paths, steps or readability to a hash.
       ## True once ``pathhash.dat`` has been added to the container.
     currentPathVersions: Table[string, uint64]
       ## GDH-M1 / design §6.1 — per path STRING, the id of the most
@@ -1075,41 +1088,78 @@ proc linehits*(w: var MultiStreamTraceWriter): var LinehitsBuilder =
 proc writeReadyFuncs(w: var MultiStreamTraceWriter,
     atClose = false): Result[void, string]
 
-proc appendPathHash(w: var MultiStreamTraceWriter, id: uint64, path: string,
-    content: openArray[byte], hasContent: bool): Result[void, string] =
-  ## Append the ``pathhash.dat`` record of path ``id`` if ``id`` is the path
-  ## just appended to ``paths.dat`` (``internal-files.md`` §"`pathhash.dat` —
-  ## source content hashes"): the XXH3-128 of ``content`` when the recorder
-  ## passed it, otherwise of the file at ``path``, read once, here.  An id
-  ## that already has its record (a repeat registration) appends nothing, so
-  ## the member holds exactly one record per path id.
+proc enablePathHashes*(w: var MultiStreamTraceWriter): Result[void, string] =
+  ## Opt in to ``pathhash.dat`` (``internal-files.md`` §"`pathhash.dat` —
+  ## source content hashes"): from here on every path this writer interns
+  ## gets a 17-byte record holding the XXH3-128 of its content.
   ##
-  ## A writer interning through tables another producer owns
-  ## (``sharedInterning``) allocates its path ids from that producer's
-  ## counter, interleaved with ids it never sees, so it cannot keep a table
-  ## keyed by them; it writes no ``pathhash.dat``.
+  ## Off by default for now: the member adds a root entry and blocks, so a
+  ## writer that emitted it unasked would no longer write the same container
+  ## as the other implementation's writer does for the same recording.  Both
+  ## switch it on together.
+  ##
+  ## Must be called before the first path is registered, so the member holds
+  ## a record for every path id.  Refused on a writer interning through
+  ## another producer's tables (``sharedInterning``): that producer allocates
+  ## path ids this writer never sees, so it cannot keep a table keyed by them.
+  if w.closed:
+    return err("writer is closed")
   if w.sharedInterning != nil:
-    return ok()
-  if not w.hasPathHashes:
-    let tableRes = initFixedRecordTableWriter(w.container, PathHashMember,
-      PathHashRecordSize)
-    if tableRes.isErr:
-      return err(PathHashMember & ": " & tableRes.error)
-    w.pathHashes = tableRes.get()
-    w.hasPathHashes = true
+    return err("enablePathHashes: this writer interns paths through tables " &
+      "another producer owns, which assigns path ids this writer never " &
+      "sees, so it cannot keep pathhash.dat's one record per path id")
+  if w.paths.len > 0:
+    return err("enablePathHashes: " & $w.paths.len & " path(s) are already " &
+      "interned without a hash record; enable it before the first " &
+      "registerPath")
+  w.pathHashesEnabled = true
+  ok()
+
+proc pathHashFailure*(w: MultiStreamTraceWriter): string =
+  ## Why ``pathhash.dat`` stopped being written ("" when it did not).  Paths
+  ## registered after the failure have no record; readers answer ``none``
+  ## for them.
+  w.pathHashFailure
+
+proc preparePathHashes(w: var MultiStreamTraceWriter) =
+  ## Create ``pathhash.dat`` when hashes are enabled and it does not exist
+  ## yet.  Called before a path is interned, so a creation that fails leaves
+  ## no ``paths.dat`` record behind it, only a stopped member.
+  if not w.pathHashesEnabled or w.hasPathHashes or
+      w.pathHashFailure.len > 0:
+    return
+  let tableRes = initFixedRecordTableWriter(w.container, PathHashMember,
+    PathHashRecordSize)
+  if tableRes.isErr:
+    w.pathHashFailure = PathHashMember & ": " & tableRes.error
+    return
+  w.pathHashes = tableRes.get()
+  w.hasPathHashes = true
+
+proc appendPathHash(w: var MultiStreamTraceWriter, id: uint64, path: string,
+    content: openArray[byte], hasContent: bool) =
+  ## Append the ``pathhash.dat`` record of path ``id``, the path just
+  ## appended to ``paths.dat``: the XXH3-128 of ``content`` when the
+  ## recorder passed it, otherwise of the file at ``path``, read once, here
+  ## (``hashSourceFile``: ``kind = 0`` for anything but a readable regular
+  ## file).  An id that already has its record appends nothing.
+  ##
+  ## Best-effort: a failure stops the member (``pathHashFailure``) rather
+  ## than the registration.  Records are only ever appended for the next id,
+  ## so what was written stays a prefix of the path ids.
+  if not w.hasPathHashes or w.pathHashFailure.len > 0:
+    return
   let recorded = w.pathHashes.count()
   if id < recorded:
-    return ok()
+    return
   if id > recorded:
-    return err(PathHashMember & ": path id " & $id & " was registered " &
-      "with only " & $recorded & " hash record(s) written; a record " &
-      "appended now would be paired with the wrong path")
+    w.pathHashFailure = PathHashMember & ": path id " & $id &
+      " was registered with only " & $recorded & " hash record(s) written"
+    return
   let h = if hasContent: hashSourceContent(content) else: hashSourceFile(path)
-  let rec = encodePathHash(h)
-  let appendRes = w.container.append(w.pathHashes, rec)
+  let appendRes = w.container.append(w.pathHashes, encodePathHash(h))
   if appendRes.isErr:
-    return err(PathHashMember & ": " & appendRes.error)
-  ok()
+    w.pathHashFailure = PathHashMember & ": " & appendRes.error
 
 proc registerPathImpl(w: var MultiStreamTraceWriter,
     path: string,
@@ -1124,11 +1174,14 @@ proc registerPath*(w: var MultiStreamTraceWriter,
     lineCount: uint64 = 0): Result[uint64, string] =
   ## Register a source path and return its interned ID.
   ##
-  ## A path registered for the first time gets its ``pathhash.dat`` record:
-  ## the XXH3-128 of the file at ``path``, read once, here, or ``kind = 0``
-  ## when ``path`` is not a readable regular file.  A recorder that holds
-  ## the source it ran uses ``registerPathWithContent`` instead, so the hash
-  ## is of what was run and not of a file that may have changed since.
+  ## On a writer that called ``enablePathHashes``, a path registered for
+  ## the first time gets its ``pathhash.dat`` record: the XXH3-128 of the
+  ## file at ``path``, read once, here, or ``kind = 0`` when ``path`` is not
+  ## a regular file (a FIFO, a device, a directory, a missing path) or cannot
+  ## be read.  A relative ``path`` is read against the process's current
+  ## directory.  A recorder that holds the source it ran uses
+  ## ``registerPathWithContent`` instead, so the hash is of what was run and
+  ## not of a file that may have changed since.
   ##
   ## ``lineCount`` is the number of lines the file has, and it sizes the
   ## file's slot in the line-only global position space.  It is REQUIRED
@@ -1179,6 +1232,7 @@ proc registerPathImpl(w: var MultiStreamTraceWriter,
     lineCount: uint64,
     content: openArray[byte],
     hasContent: bool): Result[uint64, string] =
+  w.preparePathHashes()
   var table: seq[uint32]
   let idRes =
     if w.columnAwareSteps:
@@ -1207,7 +1261,6 @@ proc registerPathImpl(w: var MultiStreamTraceWriter,
   if idRes.isErr:
     return err(idRes.error)
   let id = idRes.get()
-  ?w.appendPathHash(id, path, content, hasContent)
   # Track paths list for meta.dat (only add if new)
   if id == uint64(w.paths.len):
     w.paths.add(path)
@@ -1223,6 +1276,7 @@ proc registerPathImpl(w: var MultiStreamTraceWriter,
     # ``positionSpaceCounts`` reads that as the pre-table convention.
     w.pathLineCounts.add(if w.lineCountTable: lineCount else: 0'u64)
     w.extendGli()
+    w.appendPathHash(id, path, content, hasContent)
     ?w.writeReadyFuncs()
   ok(id)
 
@@ -1283,8 +1337,8 @@ proc registerPathVersion*(w: var MultiStreamTraceWriter,
   ## Register a NEW VERSION of an already-registered path, and return the
   ## new version's path id. Design §6.1.
   ##
-  ## The version gets its own ``pathhash.dat`` record, of the file at
-  ## ``path`` as it is now (``registerPathVersionWithContent`` takes the
+  ## On a writer that called ``enablePathHashes`` the version gets its own
+  ## ``pathhash.dat`` record, of the file at ``path`` as it is now (``registerPathVersionWithContent`` takes the
   ## content instead), so each version carries the hash of its own content.
   ##
   ## Unlike ``registerPath`` this **bypasses the interning lookup and
@@ -1345,6 +1399,7 @@ proc registerPathVersionImpl(w: var MultiStreamTraceWriter,
       "against its own line count and the mis-attribution would be " &
       "silent. Call enableLineCountTable before the first registerPath")
 
+  w.preparePathHashes()
   let registerName =
     when gdh1Arm(gdh1FalsifyMangle):
       # FALSIFIER (GDH-G2): disambiguate by mangling the string. This is
@@ -1393,7 +1448,6 @@ proc registerPathVersionImpl(w: var MultiStreamTraceWriter,
   if idRes.isErr:
     return err(idRes.error)
   let id = idRes.get()
-  ?w.appendPathHash(id, path, content, hasContent)
 
   if id == uint64(w.paths.len):
     when gdh1Arm(gdh1FalsifyPrepend):
@@ -1419,6 +1473,7 @@ proc registerPathVersionImpl(w: var MultiStreamTraceWriter,
       w.extendGli()
 
   w.currentPathVersions[gdh1VersionKey(path)] = id
+  w.appendPathHash(id, path, content, hasContent)
   ?w.writeReadyFuncs()
   ok(id)
 

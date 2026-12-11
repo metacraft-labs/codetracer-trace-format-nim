@@ -16,19 +16,16 @@ when defined(nimPreviewSlimSystem):
 ##
 ## The hash is an identity proof: it lets a reader that has no copy of a
 ## source in the trace check that a local file is the file that was recorded.
-## A path the writer could not read as a regular file (a pseudo-file, a path
-## that does not exist, a directory) records `kind = 0`, which matches no
-## local file.
+## A path the writer could not read as a regular file (a FIFO, a pipe, a
+## device, a path that does not exist, a directory) records `kind = 0`, which
+## matches no local file.
 
 import results
 import ../codetracer_ctfs/xxh3
 
-const pathHashHasFilesystem = defined(posix) or defined(windows)
-  ## A freestanding target (`--os:any`, the WebAssembly writer) has no file to
-  ## read: there `hashSourceFile` records `kind = 0`, and a recorder that holds
-  ## the source passes it to `hashSourceContent` instead.
-
-when pathHashHasFilesystem:
+when defined(posix):
+  import std/posix
+elif defined(windows):
   import std/os
 
 const
@@ -60,19 +57,62 @@ func hashSourceContent*(content: string): PathHash =
   ## The record for a source whose bytes the caller holds as a string.
   hashSourceContent(content.toOpenArrayByte(0, content.len - 1))
 
+when defined(posix):
+  proc hashRegularFileAt(path: string): PathHash =
+    ## Open `path` once, without blocking and without following it into a
+    ## device or a pipe's other end, check on the descriptor itself that it
+    ## is a regular file, and hash what that descriptor reads.
+    ##
+    ## The check is made on the open descriptor, not on the path, so a FIFO,
+    ## a pipe (`/dev/fd/N`, as a shell's `<(...)` hands a program its
+    ## script), a character device (`/dev/null`, `/dev/zero`) or a socket is
+    ## never read: reading one could block the recorded program, never end,
+    ## or consume bytes the program was about to read itself. `O_NONBLOCK`
+    ## makes the open of a FIFO with no writer return at once instead of
+    ## waiting for one.
+    var fd: cint
+    while true:
+      fd = posix.open(path.cstring, O_RDONLY or O_NONBLOCK or O_CLOEXEC)
+      if fd >= 0 or errno != EINTR: break
+    if fd < 0:
+      return noPathHash()
+    defer: discard posix.close(fd)
+    var st: Stat
+    if fstat(fd, st) != 0 or not S_ISREG(st.st_mode):
+      return noPathHash()
+    var content = newSeq[byte](max(int(st.st_size), 0))
+    var filled = 0
+    while true:
+      if filled == content.len:
+        content.setLen(content.len + 65536)
+      let n = posix.read(fd, addr content[filled], content.len - filled)
+      if n < 0:
+        if errno == EINTR: continue
+        return noPathHash()
+      if n == 0: break
+      filled += n
+    content.setLen(filled)
+    hashSourceContent(content)
+
 proc hashSourceFile*(path: string): PathHash =
   ## The record for the file at `path`, read once, whole.
   ##
-  ## Anything that is not a readable regular file (no such path, a directory,
-  ## a device, a file that cannot be opened or read) gives `kind = 0`: there
-  ## is no content to prove, so a reader is told there is no hash rather than
-  ## handed one of something else.
+  ## Only a regular file is hashed. Anything else — no such path, a
+  ## directory, a FIFO, a pipe, a device, a socket, a file that cannot be
+  ## opened or read — gives `kind = 0`: there is no content to prove, so a
+  ## reader is told there is no hash rather than handed one of something
+  ## else, and the recorded program is never made to wait on, or lose input
+  ## to, a read of a file that is not one. A freestanding target (`--os:any`,
+  ## the WebAssembly writer) has no file to read and always gives `kind = 0`;
+  ## a recorder there passes the source to `hashSourceContent` instead.
   if path.len == 0:
     return noPathHash()
-  when pathHashHasFilesystem:
+  when defined(posix):
+    hashRegularFileAt(path)
+  elif defined(windows):
     try:
       let info = getFileInfo(path, followSymlink = true)
-      if info.kind != pcFile:
+      if info.kind != pcFile or info.isSpecial:
         return noPathHash()
       hashSourceContent(readFile(path))
     except CatchableError:
