@@ -1108,6 +1108,16 @@ proc memberRuns*(data: openArray[byte], name: string,
       "published or has been overwritten; block 0 is the container's root directory and no " &
       "member may name it")
 
+  # The declared size is the entry's own u64 and is bounded here, in that
+  # type, before anything below converts it: no member holds more bytes than
+  # the whole image, and `int(fileSize)` of a size past `high(int)` (2^63 on
+  # a 64-bit host) raises a `RangeDefect` out of a reader that returns
+  # `Result`. A size that does fit `int` but not the image would otherwise be
+  # walked block by block until the mapping ran out.
+  if fileSize > uint64(data.len):
+    return err("internal file " & name & " declares " & $fileSize &
+      " bytes, more than the " & $data.len & "-byte container image holds")
+
   if isDirectMapBlock(mapBlock):
     let b = directDataBlock(mapBlock)
     if b == 0'u64:

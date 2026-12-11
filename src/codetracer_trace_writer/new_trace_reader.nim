@@ -129,9 +129,9 @@ type
     # no existing trace changes behaviour.
     #
     # Keyed on the interning PAYLOAD rather than on the split path
-    # (`splitInterningPayload`): the qualifier is a producer namespace
-    # (Interning-Table-Coexistence §2), so "gdscript\x1ffoo.gd" and
-    # "mcr\x1ffoo.gd" are two producers' files and not two versions of
+    # (`decodeInterningPayload`): the qualifier is a producer namespace
+    # (Interning-Table-Coexistence §2), so ("gdscript", "foo.gd") and
+    # ("mcr", "foo.gd") are two producers' files and not two versions of
     # one.  Collapsing them would attribute a native recorder's file to
     # a VM reload.
     pathVersionOrdinals: seq[uint64]

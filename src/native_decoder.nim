@@ -778,7 +778,10 @@ proc decodeNativeDocument*(data: openArray[byte], opts: NativeOpts):
       let pathR = pr.readById(i)
       if pathR.isErr:
         return err("paths.dat[" & $i & "]: " & pathR.error)
-      metaDatPaths.add(splitInterningPayload(pathR.get()).name)
+      let splitR = decodeInterningPayload(pathR.get())
+      if splitR.isErr:
+        return err("paths.dat[" & $i & "]: " & splitR.error)
+      metaDatPaths.add(splitR.get().name)
   if md.mcrFields.isSome:
     let mcr = md.mcrFields.get()
     recordingMode = md.recorderId

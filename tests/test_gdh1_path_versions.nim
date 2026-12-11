@@ -453,8 +453,8 @@ proc gate_same_string_different_index() =
     "resolves a user-supplied path")
 
   # --- the subject: equal AFTER qualifier splitting, ids differ ---------
-  let splitA = splitInterningPayload(a.get())
-  let splitB = splitInterningPayload(b.get())
+  let splitA = decodeInterningPayload(a.get()).get()
+  let splitB = decodeInterningPayload(b.get()).get()
   check(splitA.name == splitB.name,
     "the two versions' path strings differ after qualifier splitting: `" &
     splitA.name & "` vs `" & splitB.name & "`")
@@ -472,11 +472,11 @@ proc gate_same_string_different_index() =
     "CONTROL ARM: a genuinely different path (`" & OtherPath &
     "`) compared EQUAL to `" & ProbePath & "`; the comparison does not " &
     "discriminate and every equality above is worthless")
-  check(splitInterningPayload(o.get()).name != splitA.name,
+  check(decodeInterningPayload(o.get()).get().name != splitA.name,
     "CONTROL ARM: the different path's split name compared equal too")
 
   # --- the same property at the interning table, under a real qualifier -
-  # GDH-OQ-8's subject: a qualified payload carries a literal 0x1f. Two
+  # GDH-OQ-8's subject: a qualified payload carries the qualifier. Two
   # versions of one file must still compare equal as strings once the
   # qualifier is split off, or design §7.1's path-string comparisons do
   # not hold for a qualified producer.
@@ -493,12 +493,12 @@ proc gate_same_string_different_index() =
     check(q1.get() != q2.get(),
       "qualified: two versions share an id")
     let pay1 = qualifiedPayload("gdscript", ProbePath)
-    check(pay1.contains(InterningUnitSeparator),
-      "the qualified payload carries no 0x1f separator; this arm is " &
+    check(pay1.len > 0 and pay1[0] == InterningQualifiedMarker,
+      "the payload is not in the qualified form; this arm is " &
       "not testing what it claims to")
-    let s1 = splitInterningPayload(pay1)
+    let s1 = decodeInterningPayload(pay1).get()
     check(s1.qualifier == "gdscript" and s1.name == ProbePath,
-      "splitInterningPayload did not recover (gdscript, " & ProbePath &
+      "decodeInterningPayload did not recover (gdscript, " & ProbePath &
       "); got (" & s1.qualifier & ", " & s1.name & ")")
 
   echo "PASS: gdh1_same_string_different_index"
