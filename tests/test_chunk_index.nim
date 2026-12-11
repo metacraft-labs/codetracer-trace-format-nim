@@ -110,6 +110,54 @@ proc test_decode_all_chunk_headers_empty() {.raises: [].} =
   doAssert decoded.len == 0, "expected 0 chunks from empty input"
   echo "PASS: test_decode_all_chunk_headers_empty"
 
+proc test_chunk_header_byte_layout() {.raises: [].} =
+  ## The header is on-disk format: u32 compressed_size, u32 event_count,
+  ## u64 first_geid, each little-endian, in that order.
+  let encoded = encodeChunkHeader(ChunkIndexEntry(
+    compressedSize: 0x04030201'u32, eventCount: 0x08070605'u32,
+    firstGeid: 0x100F0E0D0C0B0A09'u64))
+  for i in 0 ..< ChunkIndexEntrySize:
+    doAssert encoded[i] == byte(i + 1),
+      "byte " & $i & " is " & $encoded[i] & ", want " & $(i + 1)
+  echo "PASS: test_chunk_header_byte_layout"
+
+proc chunkStream(entries: openArray[ChunkIndexEntry]): seq[byte] =
+  for entry in entries:
+    for b in encodeChunkHeader(entry):
+      result.add(b)
+    for i in 0 ..< int(entry.compressedSize):
+      result.add(byte(0xAA))
+
+proc test_zero_padding_after_the_last_chunk_is_not_a_chunk() {.raises: [].} =
+  ## A stream read out of a container is zero-filled up to its block
+  ## boundary. A header whose compressed size is 0 ends the scan, so that
+  ## padding does not come back as empty chunks.
+  let entries = [
+    ChunkIndexEntry(compressedSize: 8, eventCount: 10, firstGeid: 0),
+    ChunkIndexEntry(compressedSize: 3, eventCount: 2, firstGeid: 10),
+  ]
+  var stream = chunkStream(entries)
+  for padding in [ChunkIndexEntrySize, 4 * ChunkIndexEntrySize + 5]:
+    var padded = stream
+    padded.setLen(stream.len + padding)
+    let decoded = decodeAllChunkHeaders(padded)
+    doAssert decoded.len == 2,
+      $padding & " bytes of padding gave " & $decoded.len & " chunks"
+    doAssert decoded[1] == entries[1]
+  echo "PASS: test_zero_padding_after_the_last_chunk_is_not_a_chunk"
+
+proc test_scan_stops_at_the_first_empty_header() {.raises: [].} =
+  ## Nothing after a zero-size header is read as a chunk, even a well-formed
+  ## header that follows it.
+  let a = ChunkIndexEntry(compressedSize: 4, eventCount: 1, firstGeid: 0)
+  let stop = ChunkIndexEntry(compressedSize: 0, eventCount: 7, firstGeid: 1)
+  let b = ChunkIndexEntry(compressedSize: 1, eventCount: 1, firstGeid: 2)
+  let decoded = decodeAllChunkHeaders(chunkStream([a, stop, b]))
+  doAssert decoded.len == 1, "got " & $decoded.len & " chunks"
+  doAssert decoded[0] == a
+  doAssert decodeAllChunkHeaders(chunkStream([stop, a])).len == 0
+  echo "PASS: test_scan_stops_at_the_first_empty_header"
+
 # Run all tests
 test_chunk_header_roundtrip()
 test_chunk_header_zeros()
@@ -117,3 +165,6 @@ test_chunk_header_large_values()
 test_chunk_header_at_offset()
 test_decode_all_chunk_headers()
 test_decode_all_chunk_headers_empty()
+test_chunk_header_byte_layout()
+test_zero_padding_after_the_last_chunk_is_not_a_chunk()
+test_scan_stops_at_the_first_empty_header()
