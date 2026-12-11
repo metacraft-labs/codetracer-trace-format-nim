@@ -1,0 +1,747 @@
+GATE LOG 2 — codetracer-trace-format-nim integration branch claude/land-codetracer-trace-format-nim-2
+Generated: 2026-12-10T16:52:52Z
+git rev-parse HEAD (at gate start): b789e7ddba088ba04575baca18dbb09b4ca02b66
+git rev-parse HEAD^{tree} (at gate start): 3f3d33741bac8722a42ff5918c1108597fb4cfed
+Base: agents @ 530c37c591786ab395c823537599312fb37cd6dc (origin/agents at fetch time: 530c37c591786ab395c823537599312fb37cd6dc)
+Merged, in order:
+  claude/storage-query-codec-negotiation-5u0b08 @ e018de5034ae9b08f2c698ba77536e599f027697 -> b789e7ddba088ba04575baca18dbb09b4ca02b66 (git merge --no-ff --no-edit e018de5034ae9b08f2c698ba77536e599f027697: clean, ort)
+Merge diff vs base (git diff --stat 530c37c59178 HEAD):
+   src/codetracer_ctfs/query_protocol.nim | 527 ++++++++++++++++++++++++++-
+   tests/test_query_protocol.nim          | 639 +++++++++++++++++++++++++++++++--
+   2 files changed, 1122 insertions(+), 44 deletions(-)
+Working tree at gate start (git status --porcelain): ''
+
+Environment:
+  host: Linux 6.18.44-fc-v1478 x86_64, 4 vCPU, 15 GB RAM
+  nix: nix (Nix) 2.34.6
+  dev shell: nix develop --profile /root/devshell/profile --no-write-lock-file <--override-input for every github: node of flake.lock -> git+https://github.com/<owner>/<repo>?rev=<locked rev>&shallow=1> (the same revisions flake.lock pins; the container's GitHub proxy refuses github: tarballs); flake.lock not modified
+  dev shell profile: /nix/store/k9m62k0sz07fszv1q01jicjm2kbb4c78-nix-shell-env
+unpacking 'https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst' into the Git cache...
+these 8 paths will be fetched (10.7 MiB download, 47.9 MiB unpacked):
+  /nix/store/f2vx9dwv62pmwpz26nsv94kq5jb7b3gp-bash-interactive-5.3p20
+  /nix/store/pxhz9f7mz49mfk08hs4gfmsjgmwwfk8c-bash-interactive-5.3p20-man
+  /nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57
+  /nix/store/b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8
+  /nix/store/f2i0dpmh1pbk1mbjn4kbp1ddixm946ma-libunistring-1.4.2
+  /nix/store/nggxyzmhlyxk39byfkzcfvs1jp0dswci-ncurses-6.6
+  /nix/store/w3mc9w78pkmd9ik2jz72i6yprwwdfnwq-readline-8.3p3
+  /nix/store/5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc
+copying path '/nix/store/pxhz9f7mz49mfk08hs4gfmsjgmwwfk8c-bash-interactive-5.3p20-man' from 'https://cache.nixos.org'...
+copying path '/nix/store/5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc' from 'https://cache.nixos.org'...
+copying path '/nix/store/f2i0dpmh1pbk1mbjn4kbp1ddixm946ma-libunistring-1.4.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57' from 'https://cache.nixos.org'...
+copying path '/nix/store/nggxyzmhlyxk39byfkzcfvs1jp0dswci-ncurses-6.6' from 'https://cache.nixos.org'...
+copying path '/nix/store/w3mc9w78pkmd9ik2jz72i6yprwwdfnwq-readline-8.3p3' from 'https://cache.nixos.org'...
+copying path '/nix/store/f2vx9dwv62pmwpz26nsv94kq5jb7b3gp-bash-interactive-5.3p20' from 'https://cache.nixos.org'...
+  nim: Nim Compiler Version 2.2.8 [Linux: amd64] (/nix/store/1xrwb82h110s39nm844zdx40s1wk98f7-nim-2.2.8/bin/nim)
+  just: just 1.43.1
+  gcc: gcc (GCC) 14.3.0
+  nixfmt: nixfmt 1.2.0
+  NIMBLE_DIR=/home/user/codetracer-trace-format-nim/.nimble
+  REPRO_VARIANTS=toolPathsFile=/nix/store/av30k0m0p11dds83fn9z8h1d9jisjail-trace-format-nim-tool-paths.json
+  sibling ../codetracer-trace-format-spec @ eac36f16a6c94ec2e44467b2f329e78642b78a07 (the revision .github/sibling-repos pins)
+  nimble: nimble v0.20.1 compiled at 1980-01-01 00:00:00
+
+==================================================================
+STEP: nim c -r tests/test_query_protocol.nim (lander-named)
+COMMAND: nim c -r tests/test_query_protocol.nim
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T16:53:29Z
+TIMEOUT: 1200s
+------------------------------------------------------------------
+Hint: used config file '/nix/store/1xrwb82h110s39nm844zdx40s1wk98f7-nim-2.2.8/nim/config/nim.cfg' [Conf]
+Hint: used config file '/nix/store/1xrwb82h110s39nm844zdx40s1wk98f7-nim-2.2.8/nim/config/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/tests/config.nims' [Conf]
+......................................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+.................
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+CC: system/exceptions.nim
+CC: std/private/digitsutils.nim
+CC: std/assertions.nim
+CC: std/objectdollar.nim
+CC: system/dollars.nim
+CC: std/syncio.nim
+CC: system.nim
+CC: results-0.5.1-0000000000000000000000000000000000000002/results.nim
+CC: codetracer_trace_writer/varint.nim
+CC: codetracer_trace_writer/step_encoding.nim
+CC: math.nim
+CC: algorithm.nim
+CC: strutils.nim
+CC: codetracer_ctfs/live_page.nim
+CC: codetracer_ctfs/types.nim
+CC: tables.nim
+CC: codetracer_ctfs/base40.nim
+CC: codetracer_ctfs/os_io.nim
+CC: codetracer_ctfs/block_mapping.nim
+CC: codetracer_ctfs/container.nim
+CC: codetracer_ctfs/streaming.nim
+CC: codetracer_ctfs/zstd_bindings.nim
+CC: codetracer_ctfs/chunk_cache.nim
+CC: codetracer_ctfs/member_view.nim
+CC: codetracer_trace_writer/record_chunk.nim
+CC: codetracer_trace_writer/exec_stream.nim
+CC: codetracer_ctfs/query_protocol.nim
+CC: test_query_protocol.nim
+Hint:  [Link]
+Hint: mm: orc; threads: on; opt: none (DEBUG BUILD, `-d:release` generates faster code)
+96159 lines; 5.959s; 175.402MiB peakmem; proj: /home/user/codetracer-trace-format-nim/tests/test_query_protocol.nim; out: /home/user/codetracer-trace-format-nim/tests/test_query_protocol [SuccessX]
+Hint: /home/user/codetracer-trace-format-nim/tests/test_query_protocol [Exec]
+PASS: test_fetch_block_roundtrip
+PASS: test_fetch_range_roundtrip
+PASS: test_query_metadata_roundtrip
+PASS: test_query_step_roundtrip
+PASS: test_query_values_roundtrip
+PASS: test_query_call_roundtrip
+PASS: test_query_events_roundtrip
+PASS: test_authenticate_layout
+PASS: test_authenticate_unknown_compression_bits
+PASS: test_ping_roundtrip
+PASS: test_error_response
+PASS: test_auth_result_layout
+PASS: test_pong_response
+PASS: test_block_data_response
+PASS: test_frame_encoding
+PASS: test_frame_short_header
+PASS: test_empty_request_decode
+PASS: test_unknown_request_type
+PASS: test_large_varint_roundtrip
+PASS: test_framed_request_roundtrip
+PASS: test_version_zero_gets_status_4
+PASS: test_negotiation_selects_version_and_compression
+PASS: test_compression_wrapping_layout
+PASS: test_compression_wrapping_refusals
+PASS: test_metadata_result_layout
+PASS: test_step_result_position_layout
+PASS: test_step_result_raise_layout
+PASS: test_step_result_thread_layout
+PASS: test_step_result_source_reload_layout
+PASS: test_unwrap_size_zero_frame_followed_by_more_data
+PASS: test_unwrap_refuses_huge_declared_size
+PASS: test_hostile_lengths_are_refused
+PASS: test_step_result_for_delta_step_is_absolute
+------------------------------------------------------------------
+END: 2026-12-10T16:53:35Z
+RESULT: nim c -r tests/test_query_protocol.nim (lander-named) exit=0 duration=6s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: just lint (lander-named; also the pre-commit 'lint' hook)
+COMMAND: just lint
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T16:53:40Z
+TIMEOUT: 1800s
+------------------------------------------------------------------
+nim check --hints:off --warnings:off -p:src src/codetracer_ctfs.nim
+nim check --hints:off --warnings:off -p:src src/codetracer_trace_types.nim
+nim check --hints:off --warnings:off -p:src src/codetracer_profile_writer.nim
+nim check --hints:off --warnings:off -p:src src/codetracer_trace_reader.nim
+nim check --hints:off --warnings:off -p:src src/codetracer_ct_print_lib.nim
+nixfmt --check flake.nix
+------------------------------------------------------------------
+END: 2026-12-10T16:53:48Z
+RESULT: just lint (lander-named; also the pre-commit 'lint' hook) exit=0 duration=8s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: pre-commit run --all-files (the committed .pre-commit-config.yaml: check-added-large-files, ban-added-ct-recordings, lint)
+COMMAND: pre-commit run --all-files --show-diff-on-failure
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T16:54:07Z
+TIMEOUT: 1800s
+------------------------------------------------------------------
+[INFO] Initializing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Initializing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Installing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+[INFO] Installing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+check for added large files..............................................Passed
+ban added .ct recordings.............................(no files to check)Skipped
+lint.....................................................................Passed
+------------------------------------------------------------------
+END: 2026-12-10T16:54:25Z
+RESULT: pre-commit run --all-files (the committed .pre-commit-config.yaml: check-added-large-files, ban-added-ct-recordings, lint) exit=0 duration=18s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: ci/check-ci-refs.sh --self-test (ci-refs.yml step 1)
+COMMAND: ci/check-ci-refs.sh --self-test
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T16:54:30Z
+TIMEOUT: 900s
+------------------------------------------------------------------
+  ok   uses: @main that does not exist is fatal
+  ok   uses: @dev resolves and passes
+  ok   uses: a resolving but non-default @main is fatal
+  ok   push filter with no live branch is fatal
+  ok   push filter with a dead entry but a live one only warns
+  ok   clone-step ref: main that does not exist is fatal
+  ok   version tags are left alone
+  ok   unreachable network fails with CI set
+  ok   unreachable network skips with CI unset
+  ok   the scanner reports a non-zero ref count (not vacuous)
+  ok   full slashed ref resolves without truncation
+  ok   missing full slashed ref is fatal
+  ok   multiline push filter with no live branch is fatal
+  ok   multiline push filter with a live branch only warns
+  ok   quoted inline branch filter resolves
+  ok   unknown default branch fails closed in CI
+  ok   a remote HTTP error fails under CI, labelled as a remote error
+  ok   a remote HTTP error fails without CI too (no offline skip)
+  ok   an unreachable network is labelled as such, not as a remote error
+  ok   control: a doubled Authorization header is rejected by the stub
+  ok   real git: token + persisted checkout header sends ONE header
+  ok   real git: an HTTP 403 is reported as a remote error with git's reason
+  ok   real git: a refused connection is reported as an unreachable network
+self-test: 23 passed, 0 failed
+------------------------------------------------------------------
+END: 2026-12-10T16:54:31Z
+RESULT: ci/check-ci-refs.sh --self-test (ci-refs.yml step 1) exit=0 duration=1s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: ci/check-ci-refs.sh (ci-refs.yml step 2: network observation of workflow refs)
+COMMAND: ci/check-ci-refs.sh
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T16:54:31Z
+TIMEOUT: 900s
+------------------------------------------------------------------
+refs checked: 14
+0 warning(s); no broken references.
+------------------------------------------------------------------
+END: 2026-12-10T16:54:37Z
+RESULT: ci/check-ci-refs.sh (ci-refs.yml step 2: network observation of workflow refs) exit=0 duration=6s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+PROVISIONING NOTE: the Reprobuild engine ('repro', which 'just test' / 'just build' call)
+  Fleet pin: metacraft-labs/metacraft-github-actions@dev (29dc3a6529af61e8526954e49c758341f1d1cfc7) pins/reprobuild.json -> rev 988974bf740dde6612312a72fcc62b3e6a97b764, version 0.2.38
+  Route 1 tried: nix build of git+...reprobuild?rev=988974bf...#reprobuild (the route .github/scripts/bind-unix-constructor.sh takes), with every github: input
+    overridden to a shallow git fetch at its locked rev. Refused at evaluation: reprobuild's nim-fork derivation reads
+    traceFormatSrc = codetracerPin.traceFormat, a builtins.fetchTree of github:metacraft-labs/codetracer/a7cddd8bce554f5d73a7636e2bad15605b71963c
+    (not a flake input, so no --override-input reaches it); the container's GitHub proxy answers its archive download with HTTP 403.
+  Route 2 used: CI's own Linux fallback when no binary cache serves the pin -- metacraft-github-actions setup-reprobuild/install-pin-release.sh
+    (REPRO_BUILD_PIN=988974bf740dde6612312a72fcc62b3e6a97b764, EXPECTED_VERSION=0.2.38, RUNNER_OS=Linux): prerelease pin-988974bf740dde6612312a72fcc62b3e6a97b764,
+    asset reprobuild-0.2.38-linux-x86_64.tar.gz, sha256 5b4c4c9b641f1a3e9720b30e53c01c5c09217c9675ca5a5d16b5e74bc3acfa3f verified against SHA256SUMS.
+  Installed: /root/repro-runner/reprobuild-pin-release/bin (on PATH for the steps that follow; REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon, as setup-reprobuild exports)
+  /root/repro-runner/reprobuild-pin-release/bin/repro --version: repro 0.2.38
+  REPRO_TOOL_PROVISIONING: unset (so 'repro test' uses repro.nim's defaultToolProvisioning "path": the dev shell's tools)
+
+==================================================================
+STEP: just test (lander-named: repro test; just test-ffi-controls; just test-downstream-lane)
+COMMAND: export PATH="$PATH:/root/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon && command -v repro && just test
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T16:59:32Z
+TIMEOUT: 7800s
+------------------------------------------------------------------
+/root/repro-runner/reprobuild-pin-release/bin/repro
+repro test
+repro test: no certificate — the plan's certificate-producing nodes could not be read (could not provision the C compiler that compiles the recipe
+  route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  tool store: /root/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/user/codetracer-trace-format-nim) failed (exit 1): error: changing ownership of path "/nix/store": Invalid argument
+  remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.)
+repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.VSh10w/repro-0/repro-daemon-0.sock
+repro: note: the running runquotad (pid 13327, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: preparing build
+repro: loading project interface
+repro test: error: could not provision the C compiler that compiles the recipe
+  route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  tool store: /root/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/user/codetracer-trace-format-nim) failed (exit 1): error: changing ownership of path "/nix/store": Invalid argument
+  remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.
+error: Recipe `test` failed on line 46 with exit code 1
+------------------------------------------------------------------
+END: 2026-12-10T17:00:33Z
+RESULT: just test (lander-named: repro test; just test-ffi-controls; just test-downstream-lane) exit=1 duration=61s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+NOTE: attempt 1 of 'just test' above failed in repro's provisioning of the C compiler that compiles the recipe (its route on a host with Nix evaluates github:NixOS/nixpkgs/addf7cf5...#gcc into its tool store, which this container refuses: 'changing ownership of path /nix/store: Invalid argument'). No test ran. Attempt 2 below applies the remedy repro prints: REPRO_BOOTSTRAP_CC = the dev shell's wrapped gcc (a gcc-wrapper-* store path). Nothing else changes.
+
+==================================================================
+STEP: just test, attempt 2 (REPRO_BOOTSTRAP_CC = dev shell gcc-wrapper)
+COMMAND: export PATH="$PATH:/root/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon REPRO_BOOTSTRAP_CC="$(command -v gcc)" && echo "REPRO_BOOTSTRAP_CC=$REPRO_BOOTSTRAP_CC" && command -v repro && just test
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T17:00:52Z
+TIMEOUT: 7800s
+------------------------------------------------------------------
+REPRO_BOOTSTRAP_CC=/nix/store/8v97ngkcpfzgghwnnr7fsz33p2x22gy9-gcc-wrapper-14.3.0/bin/gcc
+/root/repro-runner/reprobuild-pin-release/bin/repro
+repro test
+repro: note: the running runquotad (pid 13327, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro test: no certificate — the plan's certificate-producing nodes could not be read (could not provision the Nim compiler that compiles the recipe
+  package: nim 2.2.10
+  route: the declared Nim 2.2.10 (nixpkgs#nim at eec3e392d1862d49969beb75dd07a729002b6800), because this host has Nix
+  tool store: /root/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/eec3e392d1862d49969beb75dd07a729002b6800?narHash=sha256-Wp5g3mKC+QIjiO39yuiXkSMxzvH4PO4TAuEjCvyWvcI=#nim (from /home/user/codetracer-trace-format-nim) failed (exit 1): error: changing ownership of path "/nix/store": Invalid argument
+  remedy: Set REPRO_NIM_COMPILER to the Nim 2.2 compiler to use instead (an absolute path, or a bare `nim` to use the one on PATH on purpose). reprobuild does not fall back to PATH by itself: without a lock pin, the compiler that compiles a recipe is one it provisions (reprobuild-specs Distribution-And-Packaging.milestones.org, M5, rule 2).)
+repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.hq6y0p/repro-0/repro-daemon-0.sock
+repro: note: the running runquotad (pid 13327, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: preparing build
+repro: loading project interface
+repro test: error: could not provision the Nim compiler that compiles the recipe
+  package: nim 2.2.10
+  route: the declared Nim 2.2.10 (nixpkgs#nim at eec3e392d1862d49969beb75dd07a729002b6800), because this host has Nix
+  tool store: /root/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/eec3e392d1862d49969beb75dd07a729002b6800?narHash=sha256-Wp5g3mKC+QIjiO39yuiXkSMxzvH4PO4TAuEjCvyWvcI=#nim (from /home/user/codetracer-trace-format-nim) failed (exit 1): error: changing ownership of path "/nix/store": Invalid argument
+  remedy: Set REPRO_NIM_COMPILER to the Nim 2.2 compiler to use instead (an absolute path, or a bare `nim` to use the one on PATH on purpose). reprobuild does not fall back to PATH by itself: without a lock pin, the compiler that compiles a recipe is one it provisions (reprobuild-specs Distribution-And-Packaging.milestones.org, M5, rule 2).
+error: Recipe `test` failed on line 46 with exit code 1
+------------------------------------------------------------------
+END: 2026-12-10T17:01:52Z
+RESULT: just test, attempt 2 (REPRO_BOOTSTRAP_CC = dev shell gcc-wrapper) exit=1 duration=60s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+NOTE: attempt 2 got past the C compiler and failed the same way on the Nim compiler that compiles the recipe (route: github:NixOS/nixpkgs/eec3e392...#nim via Nix, refused here). No test ran. Attempt 3 adds the remedy repro prints for it: REPRO_NIM_COMPILER = the dev shell's nim (the repository's pinned Nim 2.2.8; repro's own declared recipe compiler is Nim 2.2.10).
+
+==================================================================
+STEP: just test, attempt 3 (REPRO_BOOTSTRAP_CC = dev shell gcc-wrapper, REPRO_NIM_COMPILER = dev shell nim)
+COMMAND: export PATH="$PATH:/root/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon REPRO_BOOTSTRAP_CC="$(command -v gcc)" REPRO_NIM_COMPILER="$(command -v nim)" && echo "REPRO_BOOTSTRAP_CC=$REPRO_BOOTSTRAP_CC REPRO_NIM_COMPILER=$REPRO_NIM_COMPILER" && command -v repro && just test
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T17:02:07Z
+TIMEOUT: 7800s
+------------------------------------------------------------------
+REPRO_BOOTSTRAP_CC=/nix/store/8v97ngkcpfzgghwnnr7fsz33p2x22gy9-gcc-wrapper-14.3.0/bin/gcc REPRO_NIM_COMPILER=/nix/store/1xrwb82h110s39nm844zdx40s1wk98f7-nim-2.2.8/bin/nim
+/root/repro-runner/reprobuild-pin-release/bin/repro
+repro test
+repro test: no certificate — the plan's certificate-producing nodes could not be read ($REPRO_NIM_COMPILER names /nix/store/1xrwb82h110s39nm844zdx40s1wk98f7-nim-2.2.8/bin/nim, which is Nim 2.2.8, but recipe compilation requires Nim 2.2.10 or newer (operator decision of 2026-11-24). Nim 2.2.8 names a module's generated C file after its path relative to the project only, so a recipe at a deep path makes a file name longer than the filesystem allows and the compile fails with `cannot open`. Remove the older pin or `REPRO_NIM_COMPILER`, or point it at Nim 2.2.10 or newer.)
+repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.0mWR7u/repro-0/repro-daemon-0.sock
+repro: note: the running runquotad (pid 13802, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: preparing build
+repro: loading project interface
+repro test: error: $REPRO_NIM_COMPILER names /nix/store/1xrwb82h110s39nm844zdx40s1wk98f7-nim-2.2.8/bin/nim, which is Nim 2.2.8, but recipe compilation requires Nim 2.2.10 or newer (operator decision of 2026-11-24). Nim 2.2.8 names a module's generated C file after its path relative to the project only, so a recipe at a deep path makes a file name longer than the filesystem allows and the compile fails with `cannot open`. Remove the older pin or `REPRO_NIM_COMPILER`, or point it at Nim 2.2.10 or newer.
+error: Recipe `test` failed on line 46 with exit code 1
+------------------------------------------------------------------
+END: 2026-12-10T17:03:08Z
+RESULT: just test, attempt 3 (REPRO_BOOTSTRAP_CC = dev shell gcc-wrapper, REPRO_NIM_COMPILER = dev shell nim) exit=1 duration=61s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+NOTE: attempt 3 was refused by repro itself: recipe compilation requires Nim >= 2.2.10 (the dev shell's pinned Nim is 2.2.8). No test ran.
+  The session was then paused by an account limit from about 17:11Z to 20:03Z; background jobs did not survive it. Nothing in the tree changed (HEAD still b789e7ddba088ba04575baca18dbb09b4ca02b66).
+  Attempt 4 supplies exactly the two recipe tools repro names as its own pinned routes, realised through Nix from the same nixpkgs revisions fetched with git
+  (the proxy refuses the github: archive those routes fetch), so the store paths are the ones those routes produce, substituted from cache.nixos.org:
+    nix build 'git+https://github.com/NixOS/nixpkgs?rev=eec3e392d1862d49969beb75dd07a729002b6800&shallow=1#nim' -> /nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10 (Nim Compiler Version 2.2.10 [Linux: amd64])
+    nix build 'git+https://github.com/NixOS/nixpkgs?rev=addf7cf5f383a3101ecfba091b98d0a1263dc9b8&shallow=1#gcc' -> /nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0 (gcc (GCC) 14.3.0)
+  REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc; everything else as in attempt 1.
+
+==================================================================
+STEP: just test, attempt 4 (recipe tools = repro's pinned nixpkgs nim 2.2.10 and gcc, via git fetch)
+COMMAND: export PATH="$PATH:/root/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim && command -v repro && just test
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-10T20:05:00Z
+TIMEOUT: 7800s
+------------------------------------------------------------------
+unpacking 'https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst' into the Git cache...
+/root/repro-runner/reprobuild-pin-release/bin/repro
+repro test
+repro: note: the running runquotad (pid 611, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: note: the running runquotad (pid 611, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: preparing build
+repro: loading project interface
+repro: provisioning tools
+repro: resolving tool identities
+repro: checking provider compile
+repro: running provider compile
+repro: checking project provider graph snapshot
+repro: reading lowered graph cache
+repro: lowering project graph
+repro dev-env: preparing the environment for /home/user/codetracer-trace-format-nim
+repro: note: the running runquotad (pid 611, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+[gate-log: 379 CR-redrawn progress-bar states collapsed; the last one follows]
+[########################] checked=1/1 built=1/1 running=0 executed /root/rep...
+repro dev-env: ready in 61.5s (provider compiled, environment re-derived)
+repro: checking graph actions=380
+[gate-log: 75061 CR-redrawn progress-bar states collapsed; the last one follows]
+[########################] checked=380/380 built=380/380 running=0 executed /...
+repro build: action failed: codetracer-trace-format-nim.test_execute.test_live_page_heartbeat_blocks_signals (exit code 1)
+FAIL: the heartbeat thread does not block signal 5 (SigBlk FFFFFFFE7FFBFEEF)
+1 failure(s)
+
+repro test: no certificate for 'test' — it did not pass: codetracer-trace-format-nim.test_execute.test_live_page_heartbeat_blocks_signals (asFailed, exit code 1) — fix the failing actions and re-run
+TEST-COUNTS: executed=189 passed=188 failed=1 skipped=0 cached=0 total=189 unit=test-commands
+error: Recipe `test` failed on line 46 with exit code 1
+------------------------------------------------------------------
+END: 2026-12-10T20:33:47Z
+RESULT: just test, attempt 4 (recipe tools = repro's pinned nixpkgs nim 2.2.10 and gcc, via git fetch) exit=1 duration=1727s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+NOTE: attempt 4 of 'just test' ran repro test to completion (189 executed, 188 passed, 1 failed: test_live_page_heartbeat_blocks_signals) and just stopped there, so the recipe's
+  remaining lines 'just test-ffi-controls' and 'just test-downstream-lane' did not run inside it. They are CI steps of their own (ci-reprobuild.yml 'FFI must-fail controls', 'Downstream lane contract') and run next, separately.
+  The session paused again between 20:34Z and 08:44Z (next day); tree unchanged, HEAD b789e7ddba088ba04575baca18dbb09b4ca02b66. The merge commit was pushed at 08:45Z to claude/land-codetracer-trace-format-nim-2.
+
+==================================================================
+STEP: just test-ffi-controls (just test line 2; ci-reprobuild.yml 'FFI must-fail controls')
+COMMAND: just test-ffi-controls
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-11T08:45:33Z
+TIMEOUT: 3600s
+------------------------------------------------------------------
+unpacking 'https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst' into the Git cache...
+nimble testFfiThreads
+      Info: Using the environment variable: NIMBLE_DIR='/home/user/codetracer-trace-format-nim/.nimble'
+      Info: Using the 'GITHUB_TOKEN' environment variable for GitHub API Token.
+    Warning Error getting official releases from github
+  Executing task testFfiThreads in /home/user/codetracer-trace-format-nim/codetracer_trace_format.nimble
+nim c --app:staticlib --mm:arc --threads:off --noMain -d:release --nimMainPrefix:codetracerTraceWriter -d:noSignalHandler --passC:-fPIC --path:/home/user/codetracer-trace-format-nim/src --nimcache:build/ffi-threads/nc-ship --hints:off -o:build/ffi-threads/lib-ship.a /home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/compact_profile.nim(17, 27) Warning: imported and not used: 'container' [UnusedImport]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim(156, 3) Warning: implicit conversion to 'cstring' from a non-const location: 
+## How this library was compiled, as `key:value` pairs joined by `;` —
+## for a host library built by `build_ffi.nims`,
+## `app:staticlib;threads:off;mm:arc;release:on;processLock:on`.
+## 
+## The C ABI's thread safety is a property of the BUILD, not of the source:
+## the same source compiled `--threads:on` gives every host thread its own
+## heap and crashes on a cross-thread free. A consumer that builds or
+## receives the archive some other way can ask it instead of trusting the
+## command line that produced it. The string is static and never fails.
+ffiBuildConfig; this will become a compile time error in the future [CStringConv]
+nim c --app:staticlib --mm:arc --threads:off --noMain -d:release --nimMainPrefix:codetracerTraceWriter -d:noSignalHandler --passC:-fPIC --path:/home/user/codetracer-trace-format-nim/src --nimcache:build/ffi-threads/nc-tls --hints:off --threads:on --warnings:off -o:build/ffi-threads/lib-tls.a /home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim
+nim c --app:staticlib --mm:arc --threads:off --noMain -d:release --nimMainPrefix:codetracerTraceWriter -d:noSignalHandler --passC:-fPIC --path:/home/user/codetracer-trace-format-nim/src --nimcache:build/ffi-threads/nc-nolock --hints:off --warnings:off -d:ffiNoProcessLock -o:build/ffi-threads/lib-nolock.a /home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim
+FFI-GUARD: owned child pid=1700 uid=0 budget=120s
+PASS: closed from the main thread after the worker exited (126976 bytes)
+FFI-GUARD: natural terminal elapsed=0.040670
+FFI-GUARD: owned child pid=1706 uid=0 budget=120s
+PASS: 4 concurrent writers produced identical 151552-byte containers; errors stayed per thread
+FFI-GUARD: natural terminal elapsed=0.405348
+FFI-GUARD: owned child pid=1715 uid=0 budget=120s
+FFI-GUARD: natural terminal elapsed=0.030487
+FFI-GUARD: owned child pid=1721 uid=0 budget=120s
+FFI-GUARD: natural terminal elapsed=0.010202
+PASS: --threads:on crashes the worker-exit host (exit 139); no lock fails the concurrent host; the shipped flags pass both
+nimble testFfiMutations
+      Info: Using the environment variable: NIMBLE_DIR='/home/user/codetracer-trace-format-nim/.nimble'
+      Info: Using the 'GITHUB_TOKEN' environment variable for GitHub API Token.
+    Warning Error getting official releases from github
+  Executing task testFfiMutations in /home/user/codetracer-trace-format-nim/codetracer_trace_format.nimble
+PASS: mutation ffiGuardNoCatch turns test_ffi_failures_reach_the_caller red
+PASS: mutation ffiGuardNoLatch turns test_ffi_failures_reach_the_caller red
+------------------------------------------------------------------
+END: 2026-12-11T08:47:44Z
+RESULT: just test-ffi-controls (just test line 2; ci-reprobuild.yml 'FFI must-fail controls') exit=0 duration=131s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: just test-downstream-lane (just test line 3; ci-reprobuild.yml 'Downstream lane contract')
+COMMAND: just test-downstream-lane
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-11T08:47:47Z
+TIMEOUT: 1200s
+------------------------------------------------------------------
+bash tests/test_downstream_lane.sh
+== the downstream workflow exists
+  ok   /home/user/codetracer-trace-format-nim/.github/workflows/downstream.yml exists
+  ok   its name says 'downstream' (what the CI test audit looks for)
+== it runs on push and pull_request to the mainline branches
+  ok   on.push branches are dev and stable
+  ok   on.push branches match ci-reprobuild.yml's
+  ok   on.pull_request branches are dev and stable
+  ok   on.pull_request branches match ci-reprobuild.yml's
+  ok   workflow_dispatch takes an optional codetracer_revision input
+  ok   the concurrency block is ci-reprobuild.yml's
+== codetracer comes only from the lock or a 40-hex dispatch input
+  ok   the resolve job runs ci/downstream/codetracer-revision.sh on the dispatch input alone
+  ok   the consumers job takes the revision from the resolve job
+  ok   codetracer is fetched at that revision
+  ok   the workflow names no branch for a tested repository
+== it runs every consumer the driver defines, against this checkout
+  ok   the driver defines 5 consumers (codetracer-readers codetracer-native-recorder codetracer-ruby-recorder codetracer-python-recorder codetracer-polkavm-recorder)
+  ok   consumer codetracer-readers is defined and the workflow runs it
+  ok   consumer codetracer-native-recorder is defined and the workflow runs it
+  ok   consumer codetracer-ruby-recorder is defined and the workflow runs it
+  ok   consumer codetracer-python-recorder is defined and the workflow runs it
+  ok   consumer codetracer-polkavm-recorder is defined and the workflow runs it
+  ok   one workflow step per consumer, and no other
+  ok   every consumer step runs whatever happened to the previous one
+  ok   provisioning excludes this repository, so its checkout is never reset
+  ok   siblings are resolved from codetracer's locks with this repository as self
+  ok   the job re-checks that the sibling is still the commit under test
+  ok   every sibling the driver needs is in the workflow's plan
+== ci/downstream pins codetracer
+  ok   ci/downstream/repro.nim uses "codetracer"
+  ok   ci/downstream/repro.lock pins codetracer at a 40-hex revision (5a9ede994b69fb2c4d88383cc69aa6e8d1caed6e)
+== the resolver accepts only the lock or a 40-hex dispatch input
+  ok   a 40-hex dispatch input wins over the lock
+  ok   dispatch input 'dev' is refused
+  ok   dispatch input 'main' is refused
+  ok   dispatch input 'agents' is refused
+  ok   dispatch input 'v1.0.0' is refused
+  ok   dispatch input '0123456' is refused
+  ok   dispatch input '0123456789ABCDEF0123456789ABCDEF01234567' is refused
+  ok   dispatch input '0123456789abcdef0123456789abcdef01234567 ' is refused
+  ok   dispatch input '-0123456789abcdef0123456789abcdef01234567' is refused
+  ok   the lock's exact 'codetracer' entry is read, not a codetracer-* one
+  ok   a lock with no codetracer entry is refused
+  ok   a lock pinning codetracer at a branch is refused
+  ok   a lock with two codetracer entries is refused
+  ok   a missing lock is refused
+== the codetracer reader suites are selected by what they compile
+  ok   the driver runs ci/downstream/ct-reader-suites.sh, which parses
+  ok   ct-reader-suites.sh refuses to run outside a codetracer checkout
+  ok   ct-reader-suites.sh refuses to run without CT_NIM_CACHE_ROOT
+== the native recorder rows this lane adds to the recorder's ledger are well formed
+  ok   every row names a run package, a task, a real signature and a reason, and the driver passes them
+== the driver refuses a layout that would not test this checkout
+  ok   a layout whose codetracer-trace-format-nim IS this checkout is accepted
+  ok   a layout whose codetracer-trace-format-nim is another checkout is refused (exit 2, by name)
+  ok   a layout with no codetracer-trace-format-nim is refused
+  ok   an unknown consumer is refused (exit 2, by name)
+  ok   a consumer whose sibling is missing is refused, not skipped
+== the driver's verdict: a failed consumer, or one that ran no test, fails the lane
+  ok   a consumer that fails fails the lane (exit 1, by name)
+  ok   a consumer that exits 0 but ran no test fails the lane
+  ok   a consumer that ran tests and passed passes, counted
+
+test_downstream_lane: all 52 assertions passed
+------------------------------------------------------------------
+END: 2026-12-11T08:47:48Z
+RESULT: just test-downstream-lane (just test line 3; ci-reprobuild.yml 'Downstream lane contract') exit=0 duration=1s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: TRIAGE (not a gate step): the failing repro node's test run directly, nimble test task line 93
+COMMAND: nim c -r -d:release -p:src --hints:off tests/test_live_page_heartbeat_blocks_signals.nim; rc=$?; echo "direct run exit=$rc"; exit $rc
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-11T08:47:53Z
+TIMEOUT: 900s
+------------------------------------------------------------------
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+OK: the heartbeat thread blocks every signal; the creator's mask is kept
+direct run exit=0
+------------------------------------------------------------------
+END: 2026-12-11T08:47:58Z
+RESULT: TRIAGE (not a gate step): the failing repro node's test run directly, nimble test task line 93 exit=0 duration=5s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: TRIAGE (not a gate step): repro test re-run, environment of attempt 4 (cached nodes are reused; the failed node re-executes)
+COMMAND: export PATH="$PATH:/root/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim && repro test
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-11T08:48:09Z
+TIMEOUT: 3600s
+------------------------------------------------------------------
+repro: note: the running runquotad (pid 2840, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: note: the running runquotad (pid 2840, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+repro: preparing build
+repro: loading project interface
+repro: provisioning tools
+repro: resolving tool identities
+repro: checking provider compile
+repro: running provider compile
+repro: checking project provider graph snapshot
+repro: reading lowered graph cache
+repro: lowering project graph
+repro dev-env: preparing the environment for /home/user/codetracer-trace-format-nim
+repro: note: the running runquotad (pid 2840, image sha256:1640ec4d1cfcc3c19430b368cbbb057c5652eac340ecba12cf9dfbe2c3769d07) is from another build than /root/repro-runner/reprobuild-pin-release/bin/runquotad (sha256:74d2a733c7f488b995cfe46ff08ef876d5ac5c3ec3ba4e52e45032faefd5fb3b) and is serving other clients, so this build joins it; once it is idle, the next build starts this install's. `runquota daemon pin` makes every session of this user name one runquotad
+[gate-log: 291 CR-redrawn progress-bar states collapsed; the last one follows]
+[########################] checked=1/1 built=1/1 running=0 executed /root/rep...
+repro dev-env: ready in 31.7s (provider reused, environment re-derived)
+repro: checking graph actions=380
+[gate-log: 10542 CR-redrawn progress-bar states collapsed; the last one follows]
+[########################] checked=380/380 built=88/88 running=0 executed /ho...
+repro build: action failed: codetracer-trace-format-nim.test_execute.test_live_page_heartbeat_blocks_signals (exit code 1)
+FAIL: the heartbeat thread does not block signal 5 (SigBlk FFFFFFFE7FFBFEEF)
+1 failure(s)
+
+repro test: no certificate for 'test' — it did not pass: codetracer-trace-format-nim.test_execute.test_live_page_heartbeat_blocks_signals (asFailed, exit code 1) — fix the failing actions and re-run
+TEST-COUNTS: executed=87 passed=86 failed=1 skipped=0 cached=102 total=189 unit=test-commands
+------------------------------------------------------------------
+END: 2026-12-11T08:54:29Z
+RESULT: TRIAGE (not a gate step): repro test re-run, environment of attempt 4 (cached nodes are reused; the failed node re-executes) exit=1 duration=380s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+TRIAGE NOTE (test_live_page_heartbeat_blocks_signals, the one red node of 'repro test'):
+  - fails under repro twice, identically: SigBlk FFFFFFFE7FFBFEEF = every signal blocked except 5 (SIGTRAP), 9, 19 and glibc's internal 32/33; only signal 5 is a failure.
+  - passes when run directly with its nimble command line (nim c -r -d:release -p:src tests/test_live_page_heartbeat_blocks_signals.nim): 'OK: the heartbeat thread blocks every signal'.
+  - the merge does not touch it or what it exercises: git diff --stat 530c37c59178 HEAD lists only src/codetracer_ctfs/query_protocol.nim and tests/test_query_protocol.nim.
+  - so SIGTRAP is unblocked in the heartbeat thread only under repro's monitored execution in this container (repro runs each test under 'reprobuild internal io monitor'). Not resolved here.
+
+==================================================================
+STEP: just build (= repro build, the 'default' collection; ci-reprobuild.yml 'repro build'), environment of just test attempt 4
+COMMAND: export PATH="$PATH:/root/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim && just build
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-11T08:54:59Z
+TIMEOUT: 3600s
+------------------------------------------------------------------
+repro build
+repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.x2V3MK/repro-0/repro-daemon-0.sock
+repro: preparing build
+repro: loading project interface
+repro: provisioning tools
+repro: resolving tool identities
+repro: checking provider compile
+repro: running provider compile
+repro: checking project provider graph snapshot
+repro: reading lowered graph cache
+repro: lowering project graph
+repro: checking graph actions=4
+[gate-log: 744 CR-redrawn progress-bar states collapsed; the last one follows]
+[########################] checked=4/4 built=3/3 running=0 executed /nix/stor...
+------------------------------------------------------------------
+END: 2026-12-11T08:57:33Z
+RESULT: just build (= repro build, the 'default' collection; ci-reprobuild.yml 'repro build'), environment of just test attempt 4 exit=0 duration=154s head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+STEP: just test-repro-tool-paths (ci-reprobuild.yml 'Tool paths invalidate both warm recipe graph caches'), environment of just test attempt 4
+COMMAND: export PATH="$PATH:/root/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/root/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim && just test-repro-tool-paths
+RUNS IN: nix develop /root/devshell/profile (the repository's flake dev shell), cwd /home/user/codetracer-trace-format-nim
+HEAD: b789e7ddba088ba04575baca18dbb09b4ca02b66
+START: 2026-12-11T08:57:49Z
+TIMEOUT: 3600s
+------------------------------------------------------------------
+python3 tests/repro_tool_paths.py
+PASS: owning shell refreshes its manifest and preserves unrelated variants
+PASS: unchanged selection and contents reuse both graph caches
+Checking CT_PCRE_LIB_DIR against warm graph caches
+PASS: CT_PCRE_LIB_DIR: content edit updates flags/inputs; missing field is refused
+Checking CT_ZSTD_INCLUDE_DIR against warm graph caches
+PASS: CT_ZSTD_INCLUDE_DIR: content edit updates flags/inputs; missing field is refused
+Checking CT_ZSTD_LIB_DIR against warm graph caches
+PASS: CT_ZSTD_LIB_DIR: content edit updates flags/inputs; missing field is refused
+Checking CT_NIM_STEW_SRC against warm graph caches
+PASS: CT_NIM_STEW_SRC: content edit updates flags/inputs; missing field is refused
+Checking CT_NIM_RESULTS_SRC against warm graph caches
+PASS: CT_NIM_RESULTS_SRC: content edit updates flags/inputs; missing field is refused
+Checking CT_NIM_UNITTEST2_SRC against warm graph caches
+PASS: CT_NIM_UNITTEST2_SRC: content edit updates flags/inputs; missing field is refused
+Checking CT_MINIO_BIN against warm graph caches
+PASS: CT_MINIO_BIN: content edit updates flags/inputs; missing field is refused
+Checking CT_PYTHON3_BIN against warm graph caches
+PASS: CT_PYTHON3_BIN: content edit updates flags/inputs; missing field is refused
+
+==================================================================
+NOTE (appended 2026-12-11T13:51:07Z): the step above did not finish. No END or RESULT line was written for it.
+  gate-step started it at 2026-12-11T08:57:49Z with a 3600 s timeout.
+  Its last output reached this log at 2026-12-11T09:10:35Z (the log file's modification time), 766 s in.
+  The session's worker was then restarted and the VM replaced (uptime 0 min at 2026-12-11T13:45:46Z),
+  which killed the process. It has no exit status.
+  Reached: 10 of the script's 13 PASS lines, and no failure:
+    - owning shell refreshes its manifest and preserves unrelated variants
+    - unchanged selection and contents reuse both graph caches
+    - the content-edit and missing-field checks for all 8 paths: CT_PCRE_LIB_DIR, CT_ZSTD_INCLUDE_DIR,
+      CT_ZSTD_LIB_DIR, CT_NIM_STEW_SRC, CT_NIM_RESULTS_SRC, CT_NIM_UNITTEST2_SRC, CT_MINIO_BIN, CT_PYTHON3_BIN
+  Not reached:
+    - selecting another manifest changes the graph and warms independently
+    - CLI override wins and missing selection has no ambient fallback
+    - malformed metadata and nonstring paths are refused by name
+  Not re-run: the task's 3-hour wall-clock budget is spent. The gate began at 2026-12-10T16:53:29Z.
+  The session was suspended from about 17:11Z to 20:03Z, from 20:34Z to 08:44Z the next day,
+  and again from about 09:10Z to 13:45Z on 2026-12-11.
+RESULT: just test-repro-tool-paths exit=none(interrupted; 10 of 13 checks passed, none failed) duration=766s+ head=b789e7ddba088ba04575baca18dbb09b4ca02b66
+
+==================================================================
+NOT RUN (appended 2026-12-11T13:51:07Z), each with the reason
+------------------------------------------------------------------
+Named by the lander:
+- Windows build: NOT RUN. No recipe here cross-compiles for Windows from Linux. `just build` (repro build)
+  builds for the host. build_ffi.nims' --target:msvc needs vcc, and its --target:mingw adds only --cc:gcc
+  (no --os:windows, no cross prefix), so on Linux it still produces Linux objects. CI builds Windows on the
+  windows-x64 and windows-arm64 legs of ci-reprobuild.yml, which need Windows runners (MSVC, the Windows SDK
+  binding, the Windows Zstd package, pwsh).
+- Android build: NOT RUN. This repository has no Android recipe and no Android CI leg. Android appears
+  only in `when defined(android)` branches of src/codetracer_ctfs/live_page.nim and
+  src/codetracer_ctfs/zstd_bindings.nim, which a consumer's Android build compiles.
+
+ci-reprobuild.yml:
+- Legs linux-arm64, macos-arm64, windows-x64 and windows-arm64: NOT RUN (need those runners), with their
+  Windows-only steps (MSVC live-page mapping test, `just test-repro-tool-path-transport`, Windows
+  compiler, SDK, Zstd and Nim payload provisioning and verification).
+- linux-x64 'repro build' / 'repro test' use --tool-provisioning=nix. Repro's Nix tool provisioning failed
+  in this container (attempt 1 above: changing ownership of path "/nix/store": Invalid argument). So
+  `just build` and `just test` ran with repro.nim's default path provisioning, and with REPRO_BOOTSTRAP_CC
+  and REPRO_NIM_COMPILER set to the gcc 14.3.0 and nim 2.2.10 from the nixpkgs revisions repro pins, fetched
+  over git (attempt 4's header).
+- 'Sibling ct-print consumer contract' (`just test-native-tool-contract`): NOT RUN. Its driver clears the
+  environment (env -i) and provisions through repro's Nix tool store, the route that failed in attempt 1.
+  REPRO_NIM_COMPILER does not survive the cleared environment.
+- 'Dev shell and flake check hook tests' (`just test-dev-shell test-flake-check-lint-hook
+  test-flake-oldest-nix`): NOT RUN. They evaluate the committed flake.lock, whose github: inputs this
+  container's proxy refuses. The dev shell used here was entered with each github: input overridden to the
+  same revision over git (--no-write-lock-file), which those tests cannot stand in for.
+- 'Reconcile authenticated inactive checkout templates' (its script is also `just
+  test-checkout-template-auth`): NOT RUN. The step reads the templates the runner captured at checkout
+  ($RUNNER_TEMP). The recipe was not run within the budget.
+- Runner-only steps: NOT RUN. These are checkout preservation and capture, token minting, the Nix install,
+  binding the committed constructor (bind-unix-constructor.sh, whose Nix build fetches codetracer with
+  builtins.fetchTree github:, refused here; see the PROVISIONING NOTE), the measured source identity
+  report, and log and evidence uploads.
+
+Other workflows:
+- conformance.yml: NOT RUN. It needs codetracer-trace-format-conformance and the Rust implementation (cross-repository).
+- downstream.yml (`just test-downstream`): NOT RUN. It builds and runs the consumers (codetracer readers,
+  native, ruby, python and polkavm recorders; private siblings). Its contract, `just test-downstream-lane`,
+  ran above (exit 0).
+- ci-refs.yml: RUN above (both steps, exit 0).
+
+Justfile recipes not run on their own:
+- test-nim, test-managed-sender-ci-routes: covered by `repro test` (their ci-test-audit lines).
+- test-ffi: `repro test` runs the C-FFI hosts; `just test-ffi-controls` ran `nimble testFfiThreads`.
+- nix-build (`nix build .#default`): NOT RUN, for the committed flake.lock reason above. `just build` built ct-print.
+- build-shared-lib: NOT RUN. No gate or workflow calls it.
+- bench: manual-only, not a gate (machine-dependent thresholds; AGENTS.md).
+- format: `just lint` ran its check form (`nixfmt --check flake.nix`).
+
+==================================================================
+GATE SUMMARY (appended 2026-12-11T13:51:37Z)
+  HEAD b789e7ddba088ba04575baca18dbb09b4ca02b66, tree 3f3d33741bac8722a42ff5918c1108597fb4cfed
+  base 530c37c59178 (as given)
+  merged: claude/storage-query-codec-negotiation-5u0b08@e018de5034ae9b08f2c698ba77536e599f027697 -> b789e7ddba088ba04575baca18dbb09b4ca02b66
+  Every step below ran at that HEAD and tree. step | exit | duration:
+------------------------------------------------------------------
+  nim c -r tests/test_query_protocol.nim (lander-named) | exit=0 | duration=6s
+  just lint (lander-named; also the pre-commit 'lint' hook) | exit=0 | duration=8s
+  pre-commit run --all-files (the committed .pre-commit-config.yaml: check-added-large-files, ban-added-ct-recordings, lint) | exit=0 | duration=18s
+  ci/check-ci-refs.sh --self-test (ci-refs.yml step 1) | exit=0 | duration=1s
+  ci/check-ci-refs.sh (ci-refs.yml step 2: network observation of workflow refs) | exit=0 | duration=6s
+  just test (lander-named: repro test; just test-ffi-controls; just test-downstream-lane) | exit=1 | duration=61s
+  just test, attempt 2 (REPRO_BOOTSTRAP_CC = dev shell gcc-wrapper) | exit=1 | duration=60s
+  just test, attempt 3 (REPRO_BOOTSTRAP_CC = dev shell gcc-wrapper, REPRO_NIM_COMPILER = dev shell nim) | exit=1 | duration=61s
+  just test, attempt 4 (recipe tools = repro's pinned nixpkgs nim 2.2.10 and gcc, via git fetch) | exit=1 | duration=1727s
+  just test-ffi-controls (just test line 2; ci-reprobuild.yml 'FFI must-fail controls') | exit=0 | duration=131s
+  just test-downstream-lane (just test line 3; ci-reprobuild.yml 'Downstream lane contract') | exit=0 | duration=1s
+  TRIAGE (not a gate step): the failing repro node's test run directly, nimble test task line 93 | exit=0 | duration=5s
+  TRIAGE (not a gate step): repro test re-run, environment of attempt 4 (cached nodes are reused; the failed node re-executes) | exit=1 | duration=380s
+  just build (= repro build, the 'default' collection; ci-reprobuild.yml 'repro build'), environment of just test attempt 4 | exit=0 | duration=154s
+  just test-repro-tool-paths (ci-reprobuild.yml), environment of just test attempt 4 | exit=none(interrupted) | duration=766s+
+------------------------------------------------------------------
+Lander-named steps:
+  nim c -r tests/test_query_protocol.nim   exit 0
+  just test                                exit 1 (attempt 4: repro test executed=189 passed=188 failed=1 skipped=0 cached=0)
+  just lint                                exit 0
+  Windows build                            NOT RUN (no Linux cross-compile recipe; see NOT RUN)
+  Android build                            NOT RUN (no Android recipe; see NOT RUN)
+VERDICT: FAILED. `just test` exits 1 on one repro node:
+  codetracer-trace-format-nim.test_execute.test_live_page_heartbeat_blocks_signals
+  "FAIL: the heartbeat thread does not block signal 5 (SigBlk FFFFFFFE7FFBFEEF)"
+  `just test` stopped at its first line, so its lines 2 and 3 ran as their own steps
+  (just test-ffi-controls exit 0, just test-downstream-lane exit 0).
+  See the TRIAGE NOTE: the test passes when run directly, and fails the same way on a repro re-run.
+  The merge does not touch it. query_protocol is referenced only by replication.nim, network_reader.nim,
+  the codetracer_ctfs.nim umbrella and tests. The failing test imports codetracer_ctfs/[container, streaming],
+  and neither imports any of those three modules directly.
+  NOT MEASURED: whether the same node fails at 530c37c59178 under repro on this container or on CI's linux-x64 runner.
+
+==================================================================
+LOG FORMAT NOTE (appended 2026-12-11T13:51:57Z)
+  The raw capture was 7108644 bytes, sha256 2ff16937ed72104b54ce6b1b428c55d9ca6db8dd160aeff32c90e850344df927.
+  Repro's terminal progress bar redraws one 80-column line with carriage returns. The raw capture held 87019
+  carriage returns (87017 progress-bar states) on five lines, 6.9 MB in all. The repository's pre-commit hook
+  check-added-large-files refuses an added file over 1024 KB. So in this copy each run of redraws is replaced by
+  one marker line, '[gate-log: N CR-redrawn progress-bar states collapsed; the last one follows]', followed by
+  the run's last state. Every other byte of output is kept: the lines without a carriage return are identical
+  and in order, and the two non-progress texts on those five lines (both 'repro build: action failed: ...')
+  are kept on lines of their own. Per raw line:
+    raw line 358: 30699 bytes, 380 CR segments, 379 progress states collapsed, 0 other segments kept
+    raw line 361: 6080064 bytes, 75063 CR segments, 75061 progress states collapsed, 1 other segments kept
+    raw line 542: 23571 bytes, 292 CR segments, 291 progress states collapsed, 0 other segments kept
+    raw line 545: 854025 bytes, 10544 CR segments, 10542 progress states collapsed, 1 other segments kept
+    raw line 581: 60264 bytes, 745 CR segments, 744 progress states collapsed, 0 other segments kept
