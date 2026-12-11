@@ -1007,75 +1007,158 @@ RESULT: RE-RUN (base comparison follow-up): just build, attempt-1 form (no REPRO
 
 ==================================================================
 CI MATRIX (F1): every job and matrix leg the repository's workflows define, each RUN or NOT RUN
+(revised after the manager's rulings; each NOT RUN item's command is in the NOT RUN section, N1-N7)
 ------------------------------------------------------------------
 .github/workflows/ci-reprobuild.yml, job `reprobuild`, strategy.matrix.include (fail-fast: false):
-  linux-x64   [self-hosted, linux, x64]            RUN here, the steps this container can run (this VM is linux x86_64), step by step:
+  linux-x64   [self-hosted, linux, x64]            RUN here: the steps this container can run (it is linux x86_64), step by step:
     - Preserve reused checkout before ordinary initialization;
-      Capture actual initialized checkout Git templates           NOT RUN: runner-only (act on the runner's reused $GITHUB_WORKSPACE and $RUNNER_TEMP)
-    - Mint installation token for cross-repo sibling clones       NOT RUN: runner secret (CI_TOKEN_PROVIDER_APP_ID / _PRIVATE_KEY)
-    - Install Nix for the declared platform shell (setup-nix)     NOT RUN as such: the container's preinstalled Nix 2.34.6 (multi-user store, nix-daemon) was used
-    - Bind committed constructor before owning shell entry        NOT RUN: .github/scripts/bind-unix-constructor.sh builds the reprobuild package through Nix; per gate log 2 its
-                                                                   evaluation fetches codetracer with builtins.fetchTree github:..., which this container's proxy refuses (HTTP 403).
-                                                                   repro came from CI's own Linux pin-prerelease route instead (header).
-    - Refresh build authentication after the constructor build    NOT RUN: runner credential
-    - Reconcile authenticated inactive checkout templates         PARTLY RUN: command 1 (ci/test-reconcile-checkout-templates.py --git <selected git>) and command 2
-                                                                   (ci/reconcile-checkout-templates.py --self-test <initialized git> <selected git>) RAN (steps below), with the dev
-                                                                   shell's git and python3 as the selected constructor (the same nixpkgs packages as .#ci-checkout-git /
-                                                                   .#ci-checkout-python) and this host's /usr/bin/git as the initialized one. Command 3 (reconcile the templates
-                                                                   the runner captured at checkout, --root $GITHUB_WORKSPACE ... --receipt) NOT RUN: it needs
-                                                                   $RUNNER_TEMP/trace-checkout-git-templates, which only the runner's capture step writes.
-    - Expose the declared non-SIP shell                           RUN (its checks; step below)
-    - Dev shell and flake check hook tests                         RUN, as three separate steps (just test-dev-shell, just test-flake-check-lint-hook, just test-flake-oldest-nix)
-                                                                   so that a failure of one does not hide the others; CI runs them in one `just` invocation
-    - Setup dev env (reprobuild flavor)                           replaced by: the flake dev shell (git-overridden inputs), the pinned reprobuild prerelease (setup-reprobuild's
-                                                                   Linux route) and the spec sibling at the .github/sibling-repos pin (header)
-    - Report measured Repro source identity                       NOT RUN: compares the engine with the bound constructor's identity (the constructor bind did not run)
-    - repro build --tool-provisioning=nix                         RUN (step below)
-    - repro test --tool-provisioning=nix                          RUN (step below)
-    - Sibling ct-print consumer contract                          RUN (just test-native-tool-contract)
-    - Tool paths invalidate both warm recipe graph caches         RUN (just test-repro-tool-paths)
-    - FFI must-fail controls                                       RUN (just test-ffi-controls)
-    - Downstream lane contract                                     RUN (just test-downstream-lane)
-    - Upload logs on failure / Retain * evidence                   NOT RUN: artifact uploads, runner-only
-  linux-arm64 [self-hosted, linux, arm64]          NOT RUN: no arm64 host (this VM is x86_64; no emulation of a CI leg was attempted)
-  macos-arm64 [self-hosted, macos, arm64, nix-darwin]  NOT RUN: no macOS host
-  windows-x64 [self-hosted, windows, x64]          NOT RUN: no Windows host. Its Windows-only steps (Check extended-length Win32 path forms, Acquire complete locked Nim
-                                                    source dependencies, Acquire declared Windows AMD64 C compiler, Require a reviewed Windows SDK binding, Provision the
-                                                    declared Windows lease authority and Nim compiler payload, Provision the declared Windows Zstd package, Validate native
-                                                    selected Nim payload binding, Verify declared compiler, MSVC live-page read-only mapping and word ABI,
-                                                    `just test-repro-tool-path-transport`, Inspect the original Windows compiler header boundary) need MSVC, the Windows
-                                                    SDK, pwsh and a Windows runner.
-  windows-arm64 [self-hosted, windows, arm64]      NOT RUN: no Windows arm64 host (same steps as windows-x64)
-.github/workflows/ci-refs.yml, job `check-refs` (ubuntu-latest): RUN (both steps: ci/check-ci-refs.sh --self-test, ci/check-ci-refs.sh)
-.github/workflows/conformance.yml, job `conformance` (reusable workflow metacraft-labs/codetracer-trace-format-conformance/.github/workflows/conformance.yml@agents):
-                                                    NOT RUN: it builds the Rust implementation and the conformance suite from other repositories, outside this
-                                                    session's repository scope (metacraft-labs/codetracer-trace-format-nim only).
-.github/workflows/downstream.yml, jobs `resolve` and `consumers` (steps codetracer-readers, codetracer-native-recorder, codetracer-ruby-recorder,
-  codetracer-python-recorder, codetracer-polkavm-recorder) [self-hosted, linux, x64]:
-                                                    NOT RUN: it clones codetracer at the ci/downstream/repro.lock pin and the consumers (private siblings among them)
-                                                    with a minted App token, and builds each in its own dev shell. Its contract, `just test-downstream-lane`, RAN.
-Pre-commit configuration (.pre-commit-config.yaml): RUN on the staged merge result (step 2). No pre-push hook is defined: default_install_hook_types is
-  unset, so scripts/install-git-hooks.sh installs the pre-commit stage only (the dev shell installed .git/hooks/pre-commit for the gate user).
+      Capture actual initialized checkout Git templates           NOT RUN: runner-only (N5)
+    - Mint installation token for cross-repo sibling clones       NOT RUN: runner secret (N5)
+    - Install Nix for the declared platform shell (setup-nix)     NOT RUN as such: the container's preinstalled Nix 2.34.6 (multi-user store,
+                                                                   nix-daemon) was used (N5)
+    - Bind committed constructor before owning shell entry        NOT RUN: its evaluation fetches github: sources, refused by the proxy (403) (N5)
+    - Refresh build authentication after the constructor build    NOT RUN: runner credential (N5)
+    - Reconcile authenticated inactive checkout templates         PARTLY RUN: command 1 RAN as step 8 (just test-checkout-template-auth, i.e.
+                                                                   ci/test-reconcile-checkout-templates.py) and command 2 RAN as step 9
+                                                                   (ci/reconcile-checkout-templates.py --self-test). Both used the dev shell's
+                                                                   git and python3 as the selected constructor (the same nixpkgs packages as
+                                                                   .#ci-checkout-git / .#ci-checkout-python) and this host's /usr/bin/git as the
+                                                                   initialized one. Command 3 NOT RUN: it needs the runner's captures (N5).
+    - Expose the declared non-SIP shell                           RUN (step 7)
+    - Dev shell and flake check hook tests                         RUN, as three steps (12, 13, 14), so that one failure cannot hide the others;
+                                                                   CI runs them in one `just` call
+    - Setup dev env (reprobuild flavor)                           replaced by: the flake dev shell (git-overridden inputs), the pinned reprobuild
+                                                                   release (setup-reprobuild's Linux route) and the spec sibling at the
+                                                                   .github/sibling-repos pin (header)
+    - Report measured Repro source identity                       NOT RUN: it compares the engine with the bound constructor (N5)
+    - repro build --tool-provisioning=nix                         RUN (step 18), with the recipe compilers supplied as locally built store paths;
+                                                                   repro's own fetch of them is NOT RUN (N1, ruling 3)
+    - repro test --tool-provisioning=nix                          RUN (step 19), same caveat (N1)
+    - Sibling ct-print consumer contract                          RUN (step 10, just test-native-tool-contract)
+    - Tool paths invalidate both warm recipe graph caches         RUN (step 11, just test-repro-tool-paths)
+    - FFI must-fail controls                                       RUN (step 5, just test-ffi-controls)
+    - Downstream lane contract                                     RUN (step 6, just test-downstream-lane)
+    - Upload logs on failure / Retain * evidence                   NOT RUN: artifact uploads, runner-only (N5)
+  linux-arm64 [self-hosted, linux, arm64]          NOT RUN: no arm64 host (N2)
+  macos-arm64 [self-hosted, macos, arm64, nix-darwin]  NOT RUN: no macOS host (N3)
+  windows-x64 [self-hosted, windows, x64]          NOT RUN: no Windows host, pwsh, MSVC or Windows SDK (N4)
+  windows-arm64 [self-hosted, windows, arm64]      NOT RUN: no Windows arm64 host (N4)
+.github/workflows/ci-refs.yml, job `check-refs` (ubuntu-latest): RUN (steps 15 and 16: ci/check-ci-refs.sh --self-test, ci/check-ci-refs.sh)
+.github/workflows/conformance.yml, job `conformance` (reusable workflow
+  metacraft-labs/codetracer-trace-format-conformance/.github/workflows/conformance.yml@agents): NOT RUN, other repositories (N6)
+.github/workflows/downstream.yml, jobs `resolve` and `consumers` (codetracer-readers, codetracer-native-recorder, codetracer-ruby-recorder,
+  codetracer-python-recorder, codetracer-polkavm-recorder) [self-hosted, linux, x64]: NOT RUN, other repositories (N7). Its contract,
+  `just test-downstream-lane`, RAN (step 6).
+Pre-commit configuration (.pre-commit-config.yaml): RUN on the staged merge result (step 2). No pre-push hook is defined: default_install_hook_types
+  is unset, so scripts/install-git-hooks.sh installs only the pre-commit stage. The dev shell installed .git/hooks/pre-commit for the gate user.
 
 ==================================================================
-NOT RUN, each with the reason (everything else the gate defines ran; see GATE SUMMARY)
+NOT RUN, each with the reason and the command that runs it
+(revised after the manager's rulings 3 and 4, see MANAGER RULINGS: the fleet lander or CI runs these before landing)
 ------------------------------------------------------------------
-CI legs and jobs: see the CI MATRIX section (linux-arm64, macos-arm64, windows-x64, windows-arm64, conformance.yml, downstream.yml consumers,
-  and the runner-only steps of linux-x64).
-Justfile recipes not run on their own:
-- test-downstream: runs the consumers (downstream.yml's job); needs codetracer and the consumer recorders beside this checkout (other repositories,
-  private siblings among them). Its contract `just test-downstream-lane` ran.
-- test-repro-tool-path-transport: `pwsh -NoProfile -File tests/repro_tool_paths_transport.ps1`; Windows' contract (windows-x64/arm64 CI step); no pwsh
-  and no Windows here.
-- test-nim (`nimble test`), test-managed-sender-ci-routes: covered by `repro test` (their `# ci-test-audit: covered-by test` lines; repro test runs
-  every file of the nimble test task, which tests/test_every_test_is_listed.nim enforces).
+N1. repro fetching its own recipe compilers: NOT RUN (ruling 3).
+    Reason: on a host with Nix, repro's route evaluates github:NixOS/nixpkgs/<rev> inputs, which Nix downloads as archives. This
+      container's proxy answers https://github.com/NixOS/nixpkgs/archive/addf7cf5f383a3101ecfba091b98d0a1263dc9b8.tar.gz with HTTP 403
+      (step 3, attempt 1; ISSUE G3-1).
+    Command: ci-reprobuild.yml 'repro build' on the non-Windows legs, in the dev shell, with REPRO_BOOTSTRAP_CC and REPRO_NIM_COMPILER unset,
+      on a Nix store that does not already hold those nixpkgs sources:
+        dev-exec repro build --tool-provisioning=nix
+      The evaluations it must complete, as repro printed the first one here:
+        github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc
+          (the C compiler that compiles the recipe; repro's CanonicalNixpkgsRev)
+        the recipe's Nim compiler from nixpkgs eec3e392d1862d49969beb75dd07a729002b6800 (repro's declared recipe-compiler route, packages/nim.nim)
+    What ran instead is a smoke check, not gate evidence (ruling 3). Steps 3 (attempt 2), 4, 5, 6, 10, 11, 18 and 19, and the two base runs of repro
+      test, had these exported (the NOTE after step 3):
+        REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc
+        REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim
+      root built both from the same nixpkgs revisions fetched over git. The steps among those that run repro compiled the recipe with them.
+      Two later runs used the attempt-1 form, without the variables: base at 20:37Z and merged tree at 21:01Z. Both passed only because those
+      sources were in the store by then, so they are not evidence of the fetch either.
+N2. ci-reprobuild.yml leg linux-arm64 [self-hosted, linux, arm64]: NOT RUN (no arm64 host). Commands, in order:
+        Preserve reused checkout before ordinary initialization (inline script on the runner's $GITHUB_WORKSPACE)
+        bash ci/capture-checkout-git-templates.sh "$RUNNER_TEMP/trace-checkout-git-templates"
+        actions/create-github-app-token@v2; metacraft-labs/metacraft-github-actions/setup-nix@dev
+        bash .github/scripts/bind-unix-constructor.sh
+        metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        Reconcile authenticated inactive checkout templates (with the selected packages from nix build .#ci-checkout-git / .#ci-checkout-python):
+          python3 ci/test-reconcile-checkout-templates.py --git <selected git>
+          python3 ci/reconcile-checkout-templates.py --self-test <initialized git> <selected git>
+          python3 ci/reconcile-checkout-templates.py --root "$GITHUB_WORKSPACE" --initialized-git <initialized git> --initialized-umask <captured umask>
+            --selected-git <selected git> --expected-head <captured head> --receipt "$RUNNER_TEMP/trace-checkout-template-reconciliation.json"
+        Expose the declared non-SIP shell (inline checks; the same checks as step 7)
+        metacraft-labs/metacraft-github-actions/setup-dev-env@dev (env-flavor: reprobuild); Report measured Repro source identity (inline script)
+        dev-exec repro build --tool-provisioning=nix
+        dev-exec repro test --tool-provisioning=nix
+        dev-exec just test-native-tool-contract
+        dev-exec just test-repro-tool-paths
+        dev-exec just test-ffi-controls
+        dev-exec just test-downstream-lane
+N3. leg macos-arm64 [self-hosted, macos, arm64, nix-darwin]: NOT RUN (no macOS host). The commands of N2 without the linux-only checkout-template
+      steps (preserve, capture, reconcile):
+        create-github-app-token; setup-nix; bash .github/scripts/bind-unix-constructor.sh; refresh-build-auth; Expose the declared non-SIP shell;
+        setup-dev-env; Report measured Repro source identity;
+        dev-exec repro build --tool-provisioning=nix; dev-exec repro test --tool-provisioning=nix; dev-exec just test-native-tool-contract;
+        dev-exec just test-repro-tool-paths; dev-exec just test-ffi-controls; dev-exec just test-downstream-lane
+N4. legs windows-x64 [self-hosted, windows, x64] and windows-arm64 [self-hosted, windows, arm64]: NOT RUN (no Windows host, pwsh, MSVC or Windows
+      SDK). Commands, in order:
+        actions/create-github-app-token@v2
+        ./ci/test-win32-path-forms.ps1
+        ./ci/acquire-windows-nim-sources.ps1 -Destination "$env:RUNNER_TEMP/trace-nim-sources"
+          -Manifest (Join-Path $env:GITHUB_WORKSPACE "ci/windows-complete-source-manifest.json") -Lock (Join-Path $env:GITHUB_WORKSPACE "flake.lock")
+          -Receipt "$env:RUNNER_TEMP/trace-nim-source-receipt.json"
+        ./ci/ensure-declared-gcc.ps1 -Destination "$env:RUNNER_TEMP/trace-nim-gcc"
+        metacraft-labs/metacraft-github-actions/setup-dev-env@dev (env-flavor: reprobuild)
+        Require a reviewed Windows SDK binding for the installed engine (inline pwsh; checks ci/windows-zstd-artifact-manifest.json sdkRevision)
+        ./ci/windows-quota-bootstrap/invoke-windows-quota-and-nim.ps1 -OutputRoot <RUNNER_TEMP root>
+        repro exec ./ci/windows-zstd-prerequisite -- pwsh -NoProfile -File ci/bind-declared-windows-zstd.ps1
+        dev-exec pwsh -NoProfile -File ./ci/test-windows-nim-payload-binding.ps1
+        Verify declared compiler (inline hash check of gcc), then
+          dev-exec pwsh -NoProfile -File ./ci/inspect-gcc-header-boundary.ps1 -ProjectInclude (Join-Path $env:GITHUB_WORKSPACE "include")
+            -ProjectHeader codetracer_crossing_state.h
+        dev-exec nim c -r '--cc:vcc' '--threads:off' '--mm:arc' '-d:release' '-p:src' '-o:build/test-bin/test_live_page_lifetime_msvc.exe' tests/test_live_page_lifetime.nim
+        dev-exec repro build
+        dev-exec repro test
+        dev-exec just test-repro-tool-path-transport
+N5. leg linux-x64: the steps that need the CI runner. NOT RUN; everything else on this leg ran here (GATE SUMMARY). Commands:
+        Preserve reused checkout before ordinary initialization (inline script on the runner's reused $GITHUB_WORKSPACE)
+        bash ci/capture-checkout-git-templates.sh "$RUNNER_TEMP/trace-checkout-git-templates"
+        actions/create-github-app-token@v2, metacraft-labs/metacraft-github-actions/setup-nix@dev, .../refresh-build-auth@dev (the runner's app secrets;
+          this container's preinstalled Nix 2.34.6 was used instead of setup-nix)
+        bash .github/scripts/bind-unix-constructor.sh (its evaluation fetches github: sources, which the proxy answers with 403, as gate log 2
+          recorded; repro came from CI's own Linux pin-release route instead, see the header)
+        command 3 of 'Reconcile authenticated inactive checkout templates':
+          python3 ci/reconcile-checkout-templates.py --root "$GITHUB_WORKSPACE" --initialized-git <captured git> --initialized-umask <captured umask>
+            --selected-git <selected git> --expected-head <captured head> --receipt "$RUNNER_TEMP/trace-checkout-template-reconciliation.json"
+          (needs $RUNNER_TEMP/trace-checkout-git-templates, which only the capture step writes; commands 1 and 2 RAN as steps 8 and 9)
+        Report measured Repro source identity (inline script; compares the engine with .repro/constructor-binding/source-revision.txt, which only
+          the constructor bind writes)
+        actions/upload-artifact@v4: Upload logs on failure, Retain constructor binding evidence, Retain checkout template authority hashes
+        repro fetching its own recipe compilers inside 'repro build' / 'repro test': N1.
+N6. conformance.yml, job `conformance`: NOT RUN. It builds the Rust implementation and the conformance suite, which are other repositories outside
+      this session's scope. Command (on pull_request or push to dev/stable, or workflow_dispatch):
+        uses: metacraft-labs/codetracer-trace-format-conformance/.github/workflows/conformance.yml@agents   (secrets: inherit)
+N7. downstream.yml, jobs `resolve` and `consumers` [self-hosted, linux, x64]: NOT RUN. codetracer and the consumer recorders are other repositories,
+      some of them private siblings. Commands:
+        bash ci/downstream/codetracer-revision.sh "${INPUT_REV}"   (resolve: the codetracer pin from ci/downstream/repro.lock)
+        bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-readers
+        bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-native-recorder
+        bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-ruby-recorder
+        bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-python-recorder
+        bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-polkavm-recorder
+      (locally, from a sibling layout: just test-downstream ../codetracer all). Its contract, `just test-downstream-lane`, RAN (step 6).
+Justfile recipes not run on their own (each covered by a step above, or not a gate):
+- test-downstream: = N7.
+- test-repro-tool-path-transport (`pwsh -NoProfile -File tests/repro_tool_paths_transport.ps1`): = N4, the Windows legs' 'Windows tool-path
+  manifest accumulation and selection'.
+- test-nim (`nimble test`), test-managed-sender-ci-routes: covered by `repro test`, per their `# ci-test-audit: covered-by test` lines.
+  repro test runs every file of the nimble test task, which tests/test_every_test_is_listed.nim enforces.
 - test-ffi (`nimble testFfi`; `nimble testFfiThreads`): repro test runs the C-FFI host edges, and `just test-ffi-controls` runs `nimble testFfiThreads`.
-- build-ct-print, build-ct-space, build-ctfs-salvage, build-static-lib: the edit-loop nimble tasks; `just build` built the same four artifacts
-  through the graph (ct-print, ct-space, ctfs-salvage, libcodetracer_trace_writer.a at the repository root).
+- build-ct-print, build-ct-space, build-ctfs-salvage, build-static-lib: the edit-loop nimble tasks. `just build` built the same four artifacts through
+  the graph: ct-print, ct-space, ctfs-salvage and libcodetracer_trace_writer.a at the repository root.
 - build-shared-lib: no gate, recipe or workflow calls it.
 - bench: `# ci-test-audit: manual-only` (machine-dependent throughput thresholds; AGENTS.md).
-- format (`nixfmt flake.nix`): rewrites the file; its check form `nixfmt --check flake.nix` ran inside `just lint`.
-- default (`just --list`): lists recipes.
+- format (`nixfmt flake.nix`): it rewrites the file. Its check form, `nixfmt --check flake.nix`, ran inside `just lint`.
+- default (`just --list`): lists the recipes.
 
 ==================================================================
 === BASE COMPARISON
@@ -1117,13 +1200,197 @@ just build, attempt 1 (step 3; no REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER) | mer
     tree 644169bbd126204f5300048f2cabb5dba3785f83.
   So attempt 1's failure depended on the environment: in the same store state, base and merged tree both pass. It is not a failure the merge
   brings in. With the remedy, `just build` passed at attempt 2 (260s), and its CI form, repro build --tool-provisioning=nix, passed as step 18 (260s).
+  Under the manager's rulings, step 3 is recorded as FLAKY, not as a clean pass (ruling 2, ISSUE G3-1). The remedy's compilers are a smoke check,
+  not gate evidence; repro's own fetch of them is NOT RUN (ruling 3, N1).
 
 ==================================================================
-=== GATE SUMMARY
+=== MANAGER RULINGS (cloud-mgr integrator rulings, 2026-12-11, received after the first version of this log was pushed in
+    f3233cc587791c6b326bdc2517d4599828b68e30; applied in this version, and no gate step was re-run for them)
+1. test_live_page_heartbeat_blocks_signals fails identically at the base, so it is PRE-EXISTING and does not block this landing. Who fixes it,
+   the test or repro's monitor, is a follow-up: FOLLOW-UP F3-1 below, with the three gate logs as evidence.
+2. Step 3 (`just build`) needed a second attempt, so it is recorded as FLAKY, not as a clean pass. It is filed as its own issue, ISSUE G3-1 below,
+   with both attempts' output and the store-state explanation.
+3. The locally built recipe compilers (REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER) are a useful smoke check, not gate evidence. The step in which
+   repro fetches its own compilers is recorded as NOT RUN (N1), with the reason, the proxy's HTTP 403, and the exact command. The fleet lander runs it.
+4. The linux-arm64, macos-arm64, windows-x64 and windows-arm64 legs, conformance.yml and downstream.yml run on the fleet or in CI before landing.
+   Each is recorded as NOT RUN with its command (N2-N7).
+The CI MATRIX, NOT RUN and GATE SUMMARY sections of this version supersede those of the first version. The step record above them is unchanged:
+it is the same capture, byte for byte (raw sha256 in the LOG FORMAT NOTE).
+
+==================================================================
+=== ISSUE G3-1 (filed under ruling 2): 'just build' needed a second attempt here: repro could not fetch its recipe compilers (HTTP 403)
+Status: open. Found by gate 3 of batch b-codetracer-trace-format-nim-1 (lander cloud-land-5), on the merged tree 03e6397772c818eec571d838944e1daba89b7a4e
+  (tree 644169bbd126204f5300048f2cabb5dba3785f83), base agents@530c37c591786ab395c823537599312fb37cd6dc.
+Classification: FLAKY gate step (ruling 2). It needed a second attempt, so it is not a clean pass, and the second attempt passed only with locally
+  built compilers, which count as a smoke check, not gate evidence (ruling 3; NOT RUN N1).
+Summary: on a host with Nix, repro provisions the two compilers that compile the recipe (repro.nim) by evaluating github:NixOS/nixpkgs/<rev>
+  inputs. Nix fetches those as archives from https://github.com/NixOS/nixpkgs/archive/<rev>.tar.gz, and this container's proxy answers that URL
+  with HTTP 403 (it lets git fetches of the same repository through). So attempt 1 failed before building anything.
+Store-state explanation:
+  - Between the attempts, at 18:52-18:59Z, root built both compilers from the same nixpkgs revisions fetched over git (the NOTE in step 3):
+      nix build 'git+https://github.com/NixOS/nixpkgs?rev=addf7cf5f383a3101ecfba091b98d0a1263dc9b8&shallow=1#gcc'
+        -> /nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0
+      nix build 'git+https://github.com/NixOS/nixpkgs?rev=eec3e392d1862d49969beb75dd07a729002b6800&shallow=1#nim'
+        -> /nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10
+    Attempt 2 passed with REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER pointing at those.
+  - Those builds also left the nixpkgs source trees of addf7cf5 and eec3e392 valid in /nix/store. When a github: input is locked by narHash and
+    its store path is already valid, Nix does not download it again. So once those sources were in the store, the attempt-1 form (no variables)
+    passed: on the base at 20:37:27Z (exit 0, 172s) and on the merged tree at 21:01:19Z (exit 0, 134s). Both records are reproduced below.
+  - So attempt 1's outcome depends on two things: what the Nix store already holds, and whether the network allows the archive download. In
+    a fresh container behind this proxy, attempt 1 fails the same way on any tree, and the merged code plays no part in it.
+What the fleet lander runs (N1): dev-exec repro build --tool-provisioning=nix, with REPRO_BOOTSTRAP_CC and REPRO_NIM_COMPILER unset, on a store
+  without those nixpkgs sources, where archive downloads from github.com are allowed.
+Possible remedies, for the owner (none applied here):
+  - allow nixpkgs archive downloads from github.com in the integrator environment;
+  - or seed the store with the two nixpkgs sources, or the two compilers, before the gate;
+  - or have repro fall back to a git fetch when the archive is refused.
+Related: gate log 1 (claude/land-codetracer-trace-format-nim-1 @ 704954c7c0ecced37f9c4001909c160e63874c04, .land/gate-1.log line 5638 and line 6429)
+  hit the same 403 on a github:NixOS/nixpkgs archive and did not run test-flake-oldest-nix because of it.
+------------------------------------------------------------------
+Attempt 1, verbatim (this log, lines 139-167):
+  | STEP: just build (Justfile build = repro build, the 'default' collection: ct-print, ct-space, ctfs-salvage, libcodetracer_trace_writer.a)
+  | COMMAND: export PATH="$PATH:/opt/gate/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/opt/gate/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon && echo "repro: $(command -v repro) ($(repro --version))" && just build
+  | RUNS IN: user gate (uid 30033), login shell: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate TERM=dumb bash -lc 'cd /home/user/codetracer-trace-format-nim && timeout -k 60 3600 nix develop /opt/gate/devshell/profile --command bash -c <COMMAND>'
+  | WORKDIR: /home/user/codetracer-trace-format-nim
+  | HEAD: 03e6397772c818eec571d838944e1daba89b7a4e  TREE: 644169bbd126204f5300048f2cabb5dba3785f83  tracked-modified-files: 0
+  | START: 2026-12-11T18:51:31Z
+  | TIMEOUT: 3600s
+  | ------------------------------------------------------------------
+  | repro: /opt/gate/repro-runner/reprobuild-pin-release/bin/repro (repro 0.2.38)
+  | repro build
+  | repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.mAAABl/repro-30033/repro-daemon-30033.sock
+  | repro: preparing build
+  | repro: loading project interface
+  | repro build: error: could not provision the C compiler that compiles the recipe
+  |   route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  |   tool store: /home/gate/.cache/repro/store/tool-store
+  |   failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/user/codetracer-trace-format-nim) failed (exit 1): error:
+  |            … while fetching the input 'github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r%2Bik4gTMyj60cQWO%2BhAYP8%3D'
+  |     
+  |            error: Failed to open archive (Source threw exception: error: unable to download 'https://github.com/NixOS/nixpkgs/archive/addf7cf5f383a3101ecfba091b98d0a1263dc9b8.tar.gz': HTTP error 403
+  |     
+  |                   response body:
+  |     
+  |                   {"message":"GitHub access to this repository is not enabled for this session. If this session has an add_repo tool (it may be a deferred tool that has to be loaded first), use it to request access to the repository you need, then retry. If add_repo answers that read access is already available and you need GitHub API or write access, call add_repo again with access:\"push\" to attach the repository with credentials. If this session has no add_repo tool, it cannot add a repository itself: use another way your instructions give to reach the repository if there is one, and otherwise say so in your answer and go on with whatever does not need it.","documentation_url":"https://docs.anthropic.com/en/docs/claude-code/github-actions"})
+  |   remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.
+  | error: Recipe `build` failed on line 15 with exit code 1
+  | ------------------------------------------------------------------
+  | END: 2026-12-11T18:52:32Z
+  | RESULT: just build (Justfile build = repro build, the 'default' collection: ct-print, ct-space, ctfs-salvage, libcodetracer_trace_writer.a) exit=1 duration=61s head=03e6397772c818eec571d838944e1daba89b7a4e tree=644169bbd126204f5300048f2cabb5dba3785f83
+Attempt 2, verbatim (this log, lines 184-211):
+  | STEP: just build, attempt 2 (REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER = the pinned-route compilers, see the NOTE above)
+  | COMMAND: export PATH="$PATH:/opt/gate/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/opt/gate/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim && echo "repro: $(command -v repro) ($(repro --version)); REPRO_BOOTSTRAP_CC=$REPRO_BOOTSTRAP_CC ($($REPRO_BOOTSTRAP_CC --version | head -1)); REPRO_NIM_COMPILER=$REPRO_NIM_COMPILER ($($REPRO_NIM_COMPILER --version | head -1))" && just build
+  | RUNS IN: user gate (uid 30033), login shell: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate TERM=dumb bash -lc 'cd /home/user/codetracer-trace-format-nim && timeout -k 60 3600 nix develop /opt/gate/devshell/profile --command bash -c <COMMAND>'
+  | WORKDIR: /home/user/codetracer-trace-format-nim
+  | HEAD: 03e6397772c818eec571d838944e1daba89b7a4e  TREE: 644169bbd126204f5300048f2cabb5dba3785f83  tracked-modified-files: 0
+  | START: 2026-12-11T18:59:21Z
+  | TIMEOUT: 3600s
+  | ------------------------------------------------------------------
+  | repro: /opt/gate/repro-runner/reprobuild-pin-release/bin/repro (repro 0.2.38); REPRO_BOOTSTRAP_CC=/nix/store/vr15iyyykg9zai6fpgvhcgyw7gckl78w-gcc-wrapper-14.3.0/bin/gcc (gcc (GCC) 14.3.0); REPRO_NIM_COMPILER=/nix/store/l7zcvd8p6hhzn83b7izsrzf2w1mc2i71-x86_64-unknown-linux-gnu-nim-wrapper-2.2.10/bin/nim (Nim Compiler Version 2.2.10 [Linux: amd64])
+  | repro build
+  | repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.Bpd4Fc/repro-30033/repro-daemon-30033.sock
+  | repro: preparing build
+  | repro: loading project interface
+  | repro: still loading project interface (1m00s in this step)
+  | repro: still loading project interface (2m00s in this step)
+  | repro: provisioning tools
+  | repro: resolving tool identities
+  | repro: checking provider compile
+  | repro: running provider compile
+  | repro: checking project provider graph snapshot
+  | repro: reading lowered graph cache
+  | repro: lowering project graph
+  | repro: checking graph actions=4
+  | [gate-log: 1080 CR-redrawn progress-bar states collapsed; the last one follows]
+  | [########################] checked=4/4 built=4/4 running=0 executed /nix/stor...
+  | ------------------------------------------------------------------
+  | END: 2026-12-11T19:03:41Z
+  | RESULT: just build, attempt 2 (REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER = the pinned-route compilers, see the NOTE above) exit=0 duration=260s head=03e6397772c818eec571d838944e1daba89b7a4e tree=644169bbd126204f5300048f2cabb5dba3785f83
+The attempt-1 form on the base, after the store held the sources (this log, lines 911-937):
+  | STEP: BASE COMPARISON: just build, attempt-1 form (no REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER), at the base tip 530c37c591786ab395c823537599312fb37cd6dc
+  | COMMAND: export PATH="$PATH:/opt/gate/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/opt/gate/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon && echo "repro: $(command -v repro) ($(repro --version)); REPRO_BOOTSTRAP_CC/REPRO_NIM_COMPILER unset (attempt-1 form)" && just build
+  | RUNS IN: user gate (uid 30033), login shell: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate TERM=dumb bash -lc 'cd /home/gate/base/codetracer-trace-format-nim && timeout -k 60 3600 nix develop /opt/gate/devshell/profile --command bash -c <COMMAND>'
+  | WORKDIR: /home/gate/base/codetracer-trace-format-nim
+  | HEAD: 530c37c591786ab395c823537599312fb37cd6dc  TREE: 125bff5858f0710446665d8d2dd26515faf937b2  tracked-modified-files: 0
+  | START: 2026-12-11T20:37:27Z
+  | TIMEOUT: 3600s
+  | ------------------------------------------------------------------
+  | repro: /opt/gate/repro-runner/reprobuild-pin-release/bin/repro (repro 0.2.38); REPRO_BOOTSTRAP_CC/REPRO_NIM_COMPILER unset (attempt-1 form)
+  | repro build
+  | repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.SAbYpH/repro-30033/repro-daemon-30033.sock
+  | repro: preparing build
+  | repro: loading project interface
+  | repro: still loading project interface (1m00s in this step)
+  | repro: provisioning tools
+  | repro: resolving tool identities
+  | repro: checking provider compile
+  | repro: running provider compile
+  | repro: checking project provider graph snapshot
+  | repro: reading lowered graph cache
+  | repro: lowering project graph
+  | repro: checking graph actions=4
+  | [gate-log: 562 CR-redrawn progress-bar states collapsed; the last one follows]
+  | [########################] checked=4/4 built=3/3 running=0 executed /nix/stor...
+  | ------------------------------------------------------------------
+  | END: 2026-12-11T20:40:19Z
+  | RESULT: BASE COMPARISON: just build, attempt-1 form (no REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER), at the base tip 530c37c591786ab395c823537599312fb37cd6dc exit=0 duration=172s head=530c37c591786ab395c823537599312fb37cd6dc tree=125bff5858f0710446665d8d2dd26515faf937b2
+The attempt-1 form on the merged tree again, the same store state (this log, lines 979-1005):
+  | STEP: RE-RUN (base comparison follow-up): just build, attempt-1 form (no REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER), on the merged tree, under the same store state as the base run
+  | COMMAND: export PATH="$PATH:/opt/gate/repro-runner/reprobuild-pin-release/bin" REPROBUILD_NIX_DAEMON_BIN=/opt/gate/repro-runner/reprobuild-pin-release/bin/reprobuild-nix-daemon && echo "repro: $(command -v repro) ($(repro --version)); REPRO_BOOTSTRAP_CC/REPRO_NIM_COMPILER unset (attempt-1 form)" && just build
+  | RUNS IN: user gate (uid 30033), login shell: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate TERM=dumb bash -lc 'cd /home/user/codetracer-trace-format-nim && timeout -k 60 3600 nix develop /opt/gate/devshell/profile --command bash -c <COMMAND>'
+  | WORKDIR: /home/user/codetracer-trace-format-nim
+  | HEAD: 03e6397772c818eec571d838944e1daba89b7a4e  TREE: 644169bbd126204f5300048f2cabb5dba3785f83  tracked-modified-files: 0
+  | START: 2026-12-11T21:01:19Z
+  | TIMEOUT: 3600s
+  | ------------------------------------------------------------------
+  | unpacking 'https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst' into the Git cache...
+  | repro: /opt/gate/repro-runner/reprobuild-pin-release/bin/repro (repro 0.2.38); REPRO_BOOTSTRAP_CC/REPRO_NIM_COMPILER unset (attempt-1 form)
+  | repro build
+  | repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.pbC9B7/repro-30033/repro-daemon-30033.sock
+  | repro: preparing build
+  | repro: loading project interface
+  | repro: provisioning tools
+  | repro: resolving tool identities
+  | repro: checking provider compile
+  | repro: running provider compile
+  | repro: checking project provider graph snapshot
+  | repro: reading lowered graph cache
+  | repro: lowering project graph
+  | repro: checking graph actions=4
+  | [gate-log: 1014 CR-redrawn progress-bar states collapsed; the last one follows]
+  | [########################] checked=4/4 built=4/4 running=0 executed /nix/stor...
+  | ------------------------------------------------------------------
+  | END: 2026-12-11T21:03:33Z
+  | RESULT: RE-RUN (base comparison follow-up): just build, attempt-1 form (no REPRO_BOOTSTRAP_CC / REPRO_NIM_COMPILER), on the merged tree, under the same store state as the base run exit=0 duration=134s head=03e6397772c818eec571d838944e1daba89b7a4e tree=644169bbd126204f5300048f2cabb5dba3785f83
+
+==================================================================
+=== FOLLOW-UP F3-1 (ruling 1): test_live_page_heartbeat_blocks_signals fails under repro's monitored execution. PRE-EXISTING; does not block.
+Question for the owner: who fixes it, the test (tests/test_live_page_heartbeat_blocks_signals.nim) or repro's io monitor, which runs each test node?
+Symptom, the same in every run:
+  repro build: action failed: codetracer-trace-format-nim.test_execute.test_live_page_heartbeat_blocks_signals (exit code 1)
+  FAIL: the heartbeat thread does not block signal 5 (SigBlk FFFFFFFE7FFBFEEF)
+  i.e. signal 5 (SIGTRAP) is unblocked in the heartbeat thread. Gate 2's triage reads the mask as every signal blocked except 5, 9, 19 and
+  glibc's internal 32/33, and only signal 5 counts as a failure.
+Run directly, outside repro, the same test passes ("OK: the heartbeat thread blocks every signal; the creator's mask is kept") in all three gates.
+The merges of this batch do not touch the test or src/codetracer_ctfs/live_page.nim.
+Evidence, three gate logs:
+  gate 1: branch claude/land-codetracer-trace-format-nim-1 @ 704954c7c0ecced37f9c4001909c160e63874c04, .land/gate-1.log
+          lines 1880-1885 (repro test: the failure, TEST-COUNTS executed=189 passed=188 failed=1), 2244 (direct run: OK), 6424-6425 (summary)
+  gate 2: branch claude/land-codetracer-trace-format-nim-2 @ a5d2d78df1d369f5378f4960f4e85ae983feb2dc, .land/gate-2.log
+          lines 364-369 and 551-556 (repro test, twice), 511-519 (direct run: OK, exit 0), 561-563 (triage note)
+  gate 3: this log (branch claude/land-codetracer-trace-format-nim-3)
+          lines 243-248 (step 4, just test: executed=190 passed=189 failed=1), 900-905 (step 19, repro test --tool-provisioning=nix),
+          462-467 (base, just test: executed=189 passed=188 failed=1), 968-973 (base, repro test --tool-provisioning=nix),
+          386-400 (triage: direct run, OK 3 of 3)
+
+==================================================================
+=== GATE SUMMARY (revised after the manager's rulings; see MANAGER RULINGS)
 TESTED TREE 644169bbd126204f5300048f2cabb5dba3785f83
   = git rev-parse HEAD^{tree} at the merge head 03e6397772c818eec571d838944e1daba89b7a4e, recorded at gate start and again before this log was
   added (the log is the branch's last, separate commit and is not part of the tested tree). Every gate step's RESULT line above names the head
   and the tree it ran on; for all 19 steps that is this head and this tree, and each step header shows 0 tracked files modified.
+  On the branch the tested tree is the tree of the merge head 03e6397 (HEAD~2). The first version of this log is f3233cc (HEAD~1), and this
+  version is HEAD; both commits change only .land/gate-3.log.
 Base: agents@530c37c591786ab395c823537599312fb37cd6dc (tree 125bff5858f0710446665d8d2dd26515faf937b2).
 Merged in order, each at its reviewed SHA (git merge --no-ff --no-edit <sha>; all clean, 'ort', no conflict; nothing resolved, regenerated or dropped):
   claude/chain-block-flush-level3-hltgeg@52a82618a096aa1df33715ede9edff085bf05fd7 -> 146c880d9254e1365c98beedaf0295e51011f5e8
@@ -1133,15 +1400,17 @@ Merged in order, each at its reviewed SHA (git merge --no-ff --no-edit <sha>; al
 Who ran it: the unprivileged user `gate` (uid 30033, gid 30033; never root, convention a), every step in a login shell
   (runuser -u gate -- env -i HOME=/home/gate ... bash -lc '...'), inside the repository's own flake dev shell (header), one build or test at a time.
 
-GATE STEPS DEFINED: 19    GATE STEPS RAN: 19
-(the lander-named lint/format, build and test recipes; the pre-commit hooks on the staged merge; every step of the CI workflows that this
- linux-x64 container can run; the Justfile test recipes those workflows call by name. What the gate defines but this container cannot run is
- listed in CI MATRIX and NOT RUN above, by name.)
+GATE STEPS THAT RAN: 19, every gate step this container can run (step 3 is FLAKY). NOT RUN: N1-N7, each with its reason and command.
+ - Ran: the lander-named lint/format, build and test recipes; the pre-commit hooks on the staged merge; every CI workflow step that this linux-x64
+   container can run; and the Justfile test recipes those workflows call by name.
+ - Not run here: the gate's steps this container cannot run, including repro's own fetch of its recipe compilers. Those are NOT RUN items N1-N7
+   above, and under rulings 3 and 4 the fleet lander or CI runs them before landing.
  #  step                                                         exit   duration  result
  1  just lint                                                    0      8s        PASS
  2  pre-commit run --all-files on the staged merge result (F2)   0      18s       PASS (check-added-large-files Passed; ban-added-ct-recordings: no .ct file among the changes; lint Passed)
- 3  just build                                                   1, 0   61s, 260s attempt 1 FAIL (repro could not provision the recipe's C compiler: HTTP 403 from the proxy on the nixpkgs
-                                                                                    archive); attempt 2, with the remedy in the NOTE, PASS. Attempt 1's failure did not reproduce with the store in the same state: base and merged tree both pass that form (BASE COMPARISON).
+ 3  just build                                                   1, 0   61s, 260s FLAKY (ruling 2), not a clean pass: attempt 1 FAIL (HTTP 403: repro could not fetch its
+                                                                                    recipe compilers); attempt 2 PASS only with the locally built compilers, a
+                                                                                    smoke check (ruling 3). ISSUE G3-1; the fetch itself is N1, NOT RUN.
  4  just test                                                    1      1338s     FAIL: 1 node of 190 executed (189 passed): test_live_page_heartbeat_blocks_signals. PRE-EXISTING: identical at base.
  5  just test-ffi-controls                                       0      84s       PASS (just test line 2, run on its own because line 1 failed)
  6  just test-downstream-lane                                    0      0s        PASS (just test line 3, run on its own because line 1 failed)
@@ -1156,8 +1425,10 @@ GATE STEPS DEFINED: 19    GATE STEPS RAN: 19
 15  ci/check-ci-refs.sh --self-test                              0      2s        PASS
 16  ci/check-ci-refs.sh                                          0      4s        PASS
 17  just nix-build                                               0      11s       PASS
-18  repro build --tool-provisioning=nix                          0      260s      PASS
-19  repro test --tool-provisioning=nix                           1      1307s     FAIL: the same node, the same output (190 executed, 189 passed). PRE-EXISTING: identical at base (189 executed, 188 passed, the same node).
+18  repro build --tool-provisioning=nix                          0      260s      PASS (the recipe compiled with the locally built compilers; their fetch is N1)
+19  repro test --tool-provisioning=nix                           1      1307s     FAIL: the same node, the same output (190 executed, 189 passed). PRE-EXISTING:
+                                                                                    identical at base (189 executed, 188 passed, the same node). Recipe compiled
+                                                                                    as in step 18.
 
 FAILURES, first error lines:
   steps 4 and 19 (repro test, in both forms):
@@ -1170,13 +1441,14 @@ FAILURES, first error lines:
       ... unable to download 'https://github.com/NixOS/nixpkgs/archive/addf7cf5f383a3101ecfba091b98d0a1263dc9b8.tar.gz': HTTP error 403
     error: Recipe `build` failed on line 15 with exit code 1
 
-VERDICT: RED, and every red check is PRE-EXISTING (convention b; BASE COMPARISON above).
+VERDICT: RED. Every red check is PRE-EXISTING (convention b; BASE COMPARISON above), step 3 is FLAKY (ruling 2), and the merge introduces no failure.
   - Steps 4 and 19 fail on one test only, test_live_page_heartbeat_blocks_signals, and it fails the same way at the base, with the same message
     and the same signal mask. Both repro test forms were also run at the base, just test and repro test --tool-provisioning=nix, and each exited 1 on that node with that output. Every other test node passes on the merged tree and at the base. The one node the merge adds,
     tests/test_block_mapping_levels.nim, passes in both forms of repro test.
-  - Step 3's attempt 1 (exit 1, HTTP 403 while provisioning the recipe's C compiler) depended on the environment, not the code. With the store in
-    the same state, the same form passed at the base (172s) and again on the merged tree (134s). With the remedy, `just build` passed at
-    attempt 2, and so did its CI form (step 18).
+  - Step 3 is FLAKY. It needed a second attempt, so it does not count as a clean pass, and it is filed as ISSUE G3-1. Its first attempt failed
+    in repro's fetch of its recipe compilers (HTTP 403). That depends on the container's Nix store and network, not on the code: the same form
+    passed on the base (172s) and on the merged tree (134s) once the store held the pinned nixpkgs sources. The fetch itself is NOT RUN here (N1).
+  - Follow-up F3-1 (ruling 1): who fixes the pre-existing heartbeat failure, the test or repro's monitor. Evidence from gate logs 1, 2 and 3.
   - The merge introduces no failure.
 
 F2 (hooks on the staged merge result): step 2 ran the repository's pre-commit configuration with `pre-commit run --all-files` in a scratch worktree
