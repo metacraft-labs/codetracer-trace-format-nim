@@ -8,7 +8,9 @@
 ## limit, or than its own bytes can inflate to; a `chunk_size` above the
 ## limit; offsets outside the data; chunks too short for the records the
 ## index says they hold, or holding more; truncated chunks and indexes;
-## record lengths whose sums overflow. Each asserts two things: the refusal
+## record lengths whose sums overflow; SourceReload changes past their limit;
+## chunks that pass every size check and still fail to inflate, which must
+## leave nothing behind. Each asserts two things: the refusal
 ## is a typed error — an `ExecChunkError` of the expected kind, or its `$` in
 ## the string the public procs return — and not a defect; and the process's
 ## peak heap (`getMaxMem`) grows by less than `HeapBudget`, so nothing was
@@ -336,6 +338,49 @@ proc test_chunks_with_more_records_than_chunk_size_are_refused() =
   doAssert full.readChunkEvents(0, events).isOk and events.len == 4
   echo "PASS: test_chunks_with_more_records_than_chunk_size_are_refused"
 
+proc test_chunks_that_fail_to_inflate_hold_no_memory() =
+  ## A frame that passes every size check but fails to inflate (it declares
+  ## more content than it holds) gives its cache slot back without its
+  ## buffer: reading many such chunks holds one chunk's buffer at a time,
+  ## not one per chunk.
+  var noise = newSeq[byte](4096)
+  var rng = initRand(0xF11)
+  for b in noise.mitems: b = byte(rng.rand(255))
+  const declared = 2 * 1024 * 1024
+  let liar = declaring(zstdFrame(noise), declared)
+  doAssert chunkContentLen(liar, false, 0).get() == declared
+  var chunks: seq[seq[byte]]
+  for _ in 0 ..< 8: chunks.add(liar)
+  chunks.add(zstdFrame(positionRecords(2, 900)))
+  var r = openSteps(stream(chunks, 4096)).get()
+  let what = "8 chunks that declare 2 MiB and inflate to 4 KiB"
+  withinHeapBudget(what):
+    for round in 0 ..< 2:
+      for c in 0 ..< 8:
+        let res = r.readEvent(uint64(c) * 4096)
+        doAssert res.isErr and "zstd decompress failed" in res.error,
+          what & ", chunk " & $c & ": " & $res
+  doAssert r.readEvent(8 * 4096 + 1).isOk
+  echo "PASS: test_chunks_that_fail_to_inflate_hold_no_memory"
+
+proc test_reads_after_a_failed_chunk_are_right() =
+  ## With a cache of one chunk, a chunk that fails to inflate takes the slot
+  ## of the chunk read before it; a read back in that chunk inflates it
+  ## again rather than reading what the failed one left in the slot.
+  let content1 = positionRecords(4, 500)
+  let chunks = @[zstdFrame(positionRecords(4, 100)),
+    declaring(zstdFrame(content1), uint64(content1.len + 1)),
+    zstdFrame(positionRecords(2, 900))]
+  var r = initExecStreamReader(stream(chunks, 4), cacheBytes = 1).get()
+  doAssert r.readEvent(0).get().globalLineIndex == 100
+  let failed = r.readEvent(4)
+  doAssert failed.isErr and "zstd decompress failed" in failed.error, $failed
+  let again = r.readEvent(0)
+  doAssert again.isOk and again.get().kind == sekAbsoluteStep and
+    again.get().globalLineIndex == 100, "chunk 0 read back as " & $again
+  doAssert r.eventPosition(3).get() == 103
+  echo "PASS: test_reads_after_a_failed_chunk_are_right"
+
 proc raiseRecord(msgLen: uint64, present: int): seq[byte] =
   ## A Raise record whose message claims `msgLen` bytes and has `present`.
   result.add(TagRaise)
@@ -368,6 +413,69 @@ proc test_record_lengths_that_overflow_are_refused() =
     let ev = decodeStepEvent(content, pos, allowSourceReload = true)
     doAssert ev.isErr and "changed files" in ev.error, "count " & $count
   echo "PASS: test_record_lengths_that_overflow_are_refused"
+
+proc reloadRecord(count: uint64, present: int): seq[byte] =
+  ## A SourceReload record that claims `count` changed files and holds
+  ## `present` of them, all zeros.
+  result.add(TagSourceReload)
+  encodeVarint(1, result)
+  encodeVarint(count, result)
+  result.setLen(result.len + 3 * present)
+  encodeVarint(0, result)
+
+proc zeroRunFrame(head, tail: openArray[byte], zeros: int): seq[byte] =
+  ## A zstd frame of `head`, `zeros` zero bytes and `tail`, from raw blocks
+  ## and RLE blocks of at most 128 KiB, so the test never holds the content
+  ## it describes.
+  proc blockHeader(last: bool, kind, size: int): seq[byte] =
+    let v = uint32(ord(last)) or (uint32(kind) shl 1) or (uint32(size) shl 3)
+    @[byte(v and 0xFF), byte((v shr 8) and 0xFF), byte((v shr 16) and 0xFF)]
+  result = @[0x28'u8, 0xB5, 0x2F, 0xFD, 0xE0] &
+    le(uint64(head.len + zeros + tail.len), 8)
+  result.add(blockHeader(false, 0, head.len))
+  result.add(head)
+  var left = zeros
+  while left > 0:
+    let n = min(left, 128 * 1024)
+    result.add(blockHeader(false, 1, n))
+    result.add(0'u8)
+    left -= n
+  result.add(blockHeader(true, 0, tail.len))
+  result.add(tail)
+
+proc test_source_reload_counts_are_bounded() =
+  ## A SourceReload count is held to `MaxSourceReloadChanges` before the
+  ## changes are allocated, even when the chunk holds that many: three zero
+  ## bytes are a change, and decode to 24.
+  let count = MaxSourceReloadChanges + 1
+  var head = positionRecords(1)
+  head.add(TagSourceReload)
+  encodeVarint(1, head)
+  encodeVarint(uint64(count), head)
+  let frame = zeroRunFrame(head, [0'u8], 3 * count)  # then in_flight_frames
+  doAssert inflate(zeroRunFrame(head, [0'u8], 6)) ==
+    head & newSeq[byte](6) & @[0'u8], "zeroRunFrame inflates as described"
+  let what = "a SourceReload record of " & $count & " changes in a " &
+    $frame.len & "-byte frame"
+  withinHeapBudget(what):
+    let opened = openSteps(stream([frame], 4))
+    doAssert opened.isErr and "marker claims" in opened.error and
+      "MaxSourceReloadChanges" in opened.error,
+      what & ": " & (if opened.isErr: opened.error else: "accepted")
+  # Under the limit, a count is still held to the bytes behind it.
+  let short = positionRecords(1) &
+    reloadRecord(uint64(MaxSourceReloadChanges), 3)
+  let what2 = "a SourceReload record claiming " & $MaxSourceReloadChanges &
+    " changes with 3 present"
+  withinHeapBudget(what2):
+    let opened2 = openSteps(stream([zstdFrame(short)], 4))
+    doAssert opened2.isErr and "bytes of the chunk can hold" in opened2.error,
+      what2 & ": " & (if opened2.isErr: opened2.error else: "accepted")
+  let under = positionRecords(1) & reloadRecord(2, 2)
+  var pos = 2
+  let decoded = decodeStepEvent(under, pos, allowSourceReload = true)
+  doAssert decoded.isOk and decoded.get().changed.len == 2, $decoded
+  echo "PASS: test_source_reload_counts_are_bounded"
 
 proc test_truncated_chunks_and_indexes_are_refused() =
   ## A chunk cut short anywhere, or an index cut short, is refused — never
@@ -423,16 +531,15 @@ proc test_refresh_bounds_the_new_index() =
   let c0 = zstdFrame(positionRecords(4))
   var r = initExecStreamReader(newContainerImage(stream([c0], 4))).get()
   let c1 = zstdFrame(positionRecords(2, 9))
-  for (what, dat, offsets) in [
-      ("an offset of 2^64 - 1", c0 & c1, @[0'u64, high(uint64)]),
-      ("an offset of 2^63", c0 & c1, @[0'u64, 1'u64 shl 63]),
+  for (what, dat, offsets, kind) in [
+      ("an offset of 2^64 - 1", c0 & c1, @[0'u64, high(uint64)],
+        eckOutOfBounds),
+      ("an offset of 2^63", c0 & c1, @[0'u64, 1'u64 shl 63], eckOutOfBounds),
       ("a frame declaring 64 GiB", c0 & declaring(c1, 64'u64 shl 30),
-        @[0'u64, uint64(c0.len)])]:
+        @[0'u64, uint64(c0.len)], eckTooLarge)]:
     let image = newContainerImage(fullContainer(dat, stepsIdx(4, offsets)))
     withinHeapBudget("refresh to " & what):
-      let refreshed = r.refresh(image)
-      doAssert refreshed.isErr, "refresh to " & what & ": accepted"
-      doAssert "eck" in refreshed.error, refreshed.error
+      r.refresh(image).refusedAs(kind, "refresh to " & what)
   doAssert r.totalEvents == 4
   let good = newContainerImage(fullContainer(c0 & c1,
     stepsIdx(4, [0'u64, uint64(c0.len)])))
@@ -527,11 +634,13 @@ proc fuzz_exec_stream_reader() =
   ## 3000 seeded mutations of valid three-chunk streams, opened from a full
   ## and from a compact container and read every way the reader offers.
   ## Every refusal is an error value, never a defect, and the peak heap grows
-  ## by no more than one chunk at the stated limits takes: its content and
-  ## one decoded event per record.
+  ## by no more than one chunk at the stated limits takes: its content, one
+  ## decoded event per record, and its SourceReload changes (the limit, and
+  ## the one record that crosses it).
   const iterations = 3000
   let bound = MaxExecChunkContentBytes +
-    MaxExecChunkRecords * sizeof(StepEvent) + HeapBudget
+    MaxExecChunkRecords * sizeof(StepEvent) +
+    2 * MaxSourceReloadChanges * sizeof(SourceReloadChange) + HeapBudget
   var rng = initRand(0x650)
   var chunks: seq[seq[byte]]
   for c in 0 ..< 3:
@@ -639,22 +748,51 @@ proc test_valid_streams_still_read() =
     doAssert n == 1000, name & ": " & $n
   echo "PASS: test_valid_streams_still_read"
 
+proc test_source_reload_changes_per_chunk_are_bounded() =
+  ## The changes of one chunk's SourceReload records together are held to
+  ## `MaxSourceReloadChanges`, as the last chunk opening the stream counts
+  ## and as any other a read decodes: two records of just over half the
+  ## limit each are refused, two of half are not. Runs after every check of
+  ## the peak heap: a record of half the limit decodes to 12 MiB.
+  let half = MaxSourceReloadChanges div 2
+  let over = positionRecords(1) & reloadRecord(uint64(half + 1), half + 1) &
+    reloadRecord(uint64(half + 1), half + 1)
+  let opened = openSteps(stream([zstdFrame(over)], 4))
+  opened.refusedAs(eckTooLarge, "a last chunk listing " & $(2 * half + 2) &
+    " changes")
+  doAssert "MaxSourceReloadChanges" in opened.error
+  var r = openSteps(stream([zstdFrame(over), zstdFrame(positionRecords(2))],
+    4)).get()
+  var events: seq[StepEvent]
+  r.readChunkEvents(0, events).refusedAs(eckTooLarge,
+    "chunk 0 listing " & $(2 * half + 2) & " changes, readChunkEvents")
+  let full = positionRecords(1) & reloadRecord(uint64(half), half) &
+    reloadRecord(uint64(half), half)
+  var fine = openSteps(stream([zstdFrame(full),
+    zstdFrame(positionRecords(2))], 4)).get()
+  doAssert fine.readChunkEvents(0, events).isOk and events.len == 3
+  echo "PASS: test_source_reload_changes_per_chunk_are_bounded"
+
 when isMainModule:
   # The malformed streams first, while the peak heap is low enough to show an
-  # allocation; the control last.
+  # allocation; then the control.
   test_index_offsets_outside_the_data_are_refused()
   test_chunk_size_above_the_limit_is_refused()
   test_chunks_too_short_for_their_records_are_refused()
   test_declared_content_above_the_limit_is_refused()
   test_declared_content_out_of_proportion_is_refused()
   test_record_lengths_that_overflow_are_refused()
+  test_source_reload_counts_are_bounded()
   test_truncated_chunks_and_indexes_are_refused()
   test_position_arithmetic_is_checked()
   test_refresh_bounds_the_new_index()
   test_chunks_with_more_records_than_chunk_size_are_refused()
+  test_chunks_that_fail_to_inflate_hold_no_memory()
+  test_reads_after_a_failed_chunk_are_right()
   fuzz_exec_stream_reader()
   test_valid_streams_still_read()
-  # Allocates a buffer of the limit itself, so it runs after every check of
-  # the peak heap.
+  # These allocate tens of MiB, so they run after every check of the peak
+  # heap.
+  test_source_reload_changes_per_chunk_are_bounded()
   test_stored_content_above_the_limit_is_refused()
   echo "ALL PASS: test_exec_stream_bounds"

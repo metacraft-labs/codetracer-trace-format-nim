@@ -56,7 +56,12 @@
 ##   it is stored as its content — is at most `MaxExecChunkContentBytes`, the
 ##   limit this reader states (`internal-files.md` §"Chunking and compression
 ##   of the runtime streams"), and a declared size is at most what the
-##   frame's own bytes can inflate to (`MaxZstdExpansion`).
+##   frame's own bytes can inflate to (`MaxZstdExpansion`);
+## - the SourceReload records of one chunk list at most
+##   `MaxSourceReloadChanges` changed files, one record included, so their
+##   decoded changes stay within 24 MiB;
+## - a chunk that fails to inflate gives its cache slot back without its
+##   buffer, so failed chunks hold no memory however many are read.
 ##
 import std/bitops
 import results
@@ -166,6 +171,9 @@ type
       ## Every record of the chunk has been decoded: `known` is its count.
     eventCount: uint32
       ## The chunk's record count, once `complete`.
+    reloadChanges: int
+      ## How many changed files the SourceReload records among the first
+      ## `known` list, at most `MaxSourceReloadChanges`.
     cursor: uint64
     anchored: bool
     posRefusedAt: int
@@ -222,10 +230,11 @@ type
       ## The chunks are stored as their content rather than as zstd frames:
       ## the container is compact (`ctfs-container.md` §1f).
     heldChunk: int
-      ## One more than the chunk the last read reached, 0 before any read;
-      ## `heldSlot` is its cache slot. Every slot is found through
-      ## `chunkSlot`, which sets both, and the cache evicts only inside it,
-      ## so the chunk named here is resident: a read in it skips the cache.
+      ## One more than the chunk the last read reached, 0 before any read
+      ## and while a chunk is being filled; `heldSlot` is its cache slot.
+      ## Every slot is found through `chunkSlot`, which sets both, and the
+      ## cache evicts only inside it, so the chunk named here is resident: a
+      ## read in it skips the cache.
     heldSlot: int
 
 proc initExecStreamWriter*(ctfs: var Ctfs,
@@ -506,11 +515,19 @@ proc overfullChunk(chunkIdx: int, chunkSize: uint32): ExecChunkError {.noinline.
   chunkErr(eckOutOfBounds, "steps.dat chunk " & $chunkIdx &
     " holds more than the " & $chunkSize & " records chunk_size allows")
 
+proc tooManyReloadChanges(chunkIdx: int): ExecChunkError {.noinline.} =
+  ## The refusal of chunk ``chunkIdx`` once its SourceReload records are
+  ## found to list more changed files than `MaxSourceReloadChanges`.
+  chunkErr(eckTooLarge, "steps.dat chunk " & $chunkIdx &
+    "'s SourceReload records list more than " & $MaxSourceReloadChanges &
+    " changed files (MaxSourceReloadChanges)")
+
 proc countSpecChunkRecords(raw: openArray[byte], chunkIdx: int,
     chunkSize: uint32, allowSourceReload: bool): Result[int, ExecChunkError] =
   var pos = 0
   var count = 0
   var decoded = 0
+  var reloadChanges = 0
   while pos < raw.len:
     if decoded >= int(chunkSize):
       return err(overfullChunk(chunkIdx, chunkSize))
@@ -519,6 +536,10 @@ proc countSpecChunkRecords(raw: openArray[byte], chunkIdx: int,
     if ev.isErr:
       return err(chunkErr(eckMalformed,
         "failed to count records in last step chunk: " & ev.unsafeError))
+    if ev.unsafeGet().kind == sekSourceReload:
+      reloadChanges += ev.unsafeGet().changed.len
+      if reloadChanges > MaxSourceReloadChanges:
+        return err(tooManyReloadChanges(chunkIdx))
     # FALSIFIER (``gdh2FalsifyUncountedMarker``,
     # gdh2_reload_marker_round_trips): treat the reload marker as "not a
     # record" while still consuming its bytes.  This is the SHORTER,
@@ -785,6 +806,9 @@ proc chunkSlot(r: var ExecStreamReader,
   if sized.isErr:
     return err($sized.error)
   let contentLen = sized.unsafeGet()
+  # `acquire` may recycle the held chunk's slot, so no chunk is held until
+  # one is committed: a read after a failed fill goes through the cache.
+  r.heldChunk = 0
 
   if r.stored:
     let slot = r.cache.acquire()
@@ -805,7 +829,9 @@ proc chunkSlot(r: var ExecStreamReader,
     frame, csize_t(compressedLen))
 
   if ZSTD_isError(decompSize) != 0:
-    # The slot was never committed, so it stays free for the next acquire.
+    # Given back with its buffer dropped: however many chunks fail to
+    # inflate, none keeps its buffer or adds a slot.
+    r.cache.abandon(slot)
     return err("zstd decompress failed for chunk " & $chunkIdx & ": " &
       $ZSTD_getErrorName(decompSize))
 
@@ -835,6 +861,13 @@ proc decodeNext(r: var ExecStreamReader, slot: int,
   if result.isErr:
     return err("failed to decode event " & $i & " of chunk " & $chunkIdx &
       ": " & result.unsafeError)
+  if result.unsafeGet().kind == sekSourceReload:
+    # Before the record is known, so a read never collects more changed
+    # files from the chunk than the limit.
+    let changes = m.reloadChanges + result.unsafeGet().changed.len
+    if changes > MaxSourceReloadChanges:
+      return err($tooManyReloadChanges(chunkIdx))
+    m.reloadChanges = changes
   if i mod StartStride == 0:
     m.starts.add(int32(m.nextPos))
   m.nextPos = pos

@@ -39,8 +39,8 @@ when defined(nimPreviewSlimSystem):
 ## var slot = cache.find(chunkIdx)
 ## if slot < 0:
 ##   slot = cache.acquire()
-##   # … fill cache.data(slot) (and cache.meta(slot)); on failure just return,
-##   # the uncommitted slot stays free …
+##   # … fill cache.data(slot) (and cache.meta(slot)); on failure
+##   # cache.abandon(slot) and return …
 ##   cache.commit(slot, chunkIdx)
 ## ```
 
@@ -213,6 +213,22 @@ proc commit*[M](c: var ChunkCache[M], slot: int, key: int) =
     # `acquire` reuses them; dropping them here would hold their memory
     # forever with nothing able to reach it.
     c.free.add(victim)
+
+proc abandon*[M](c: var ChunkCache[M], slot: int) =
+  ## Give back a slot from [acquire] whose fill failed, in place of [commit].
+  ## It goes on the free list, so the next ``acquire`` takes it instead of
+  ## adding a slot, and its buffer is dropped, so a failed fill holds no
+  ## memory. (An uncommitted slot adds nothing to the byte budget, so below
+  ## the budget ``acquire`` would otherwise add a slot per failed fill, each
+  ## keeping its buffer.) Call it once per failed ``acquire``; a committed
+  ## slot is left alone.
+  let s = int32(slot)
+  if s < 0 or s >= int32(c.slots.len) or c.slots[s].key >= 0:
+    return
+  c.unlink(s)
+  c.slots[s].data = @[]
+  c.slots[s].meta = default(M)
+  c.free.add(s)
 
 proc prepare*[M](c: var ChunkCache[M], slot: int, size: int) =
   ## Size ``slot``'s payload buffer to ``size`` **without** zero-filling it.

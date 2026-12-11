@@ -65,6 +65,13 @@ const
     ## parameter for why refusal rather than skipping is the only safe
     ## answer.
 
+  MaxSourceReloadChanges* = 1 shl 20
+    ## The most changed files a reader takes from one `TagSourceReload`
+    ## record, and from all of one chunk's (`exec_stream`). Each decodes to
+    ## a 24-byte `SourceReloadChange` from as little as three bytes, so the
+    ## bytes behind a count alone would let a 64 MiB chunk decode to 512 MiB;
+    ## this keeps it to 24 MiB.
+
 type
   StepEventKind* = enum
     sekAbsoluteStep
@@ -277,8 +284,13 @@ proc decodeOtherStepEvent(data: openArray[byte], pos: var int,
     let count = varintOrReturn(data, pos)
     # A count is a length prefix read off the wire, so it is bounded
     # against the bytes that remain before anything is allocated: the
-    # smallest possible change record is three one-byte varints. Compared as
-    # a uint64, which a count of 2^63 or more does not convert out of.
+    # smallest possible change record is three one-byte varints, and
+    # against `MaxSourceReloadChanges`. Compared as a uint64, which a count
+    # of 2^63 or more does not convert out of.
+    if count > uint64(MaxSourceReloadChanges):
+      return err("source reload marker claims " & $count &
+        " changed files, above the limit of " & $MaxSourceReloadChanges &
+        " (MaxSourceReloadChanges)")
     if count > uint64((data.len - pos) div 3):
       return err("source reload marker claims " & $count &
         " changed files, more than the remaining " & $(data.len - pos) &
