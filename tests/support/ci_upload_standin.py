@@ -102,6 +102,7 @@ import json
 import os
 import sys
 import threading
+import re
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -149,6 +150,12 @@ def presign(method: str, endpoint: str, path: str, access: str, secret: str, exp
     return f"{endpoint}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
 
 
+# A file object's path below a session's prefix (the trace-storage service's
+# `file-object-upload-url`): the xxh3-128 digest as 32 lower-case hex digits,
+# under a directory named by its first two.
+FILE_OBJECT_PATH = re.compile(r"cas/files/([0-9a-f]{2})/\1[0-9a-f]{30}")
+
+
 class Store:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -182,8 +189,18 @@ class Store:
     def check_manifest(self, session: dict, manifest: dict) -> bool:
         """Check the sender's manifest against the actual stored bytes."""
         ok = bool(manifest.get("mcrSlices"))
-        for entry in manifest.get("mcrSlices", []):
-            key = entry["sliceKey"]
+        # A file object is checked as a slice is: its key under the session's
+        # prefix, its stored length and SHA-256 the declared ones; and its
+        # `relativePath` must be where its key puts it, cas/files/<2>/<32>.
+        for entry in manifest.get("fileObjects", []):
+            key = entry["objectKey"]
+            relative = entry.get("relativePath", "")
+            if (not FILE_OBJECT_PATH.fullmatch(relative or "")
+                    or key != session["prefix"] + relative):
+                ok = False
+        entries = [(e["sliceKey"], e) for e in manifest.get("mcrSlices", [])]
+        entries += [(e["objectKey"], e) for e in manifest.get("fileObjects", [])]
+        for key, entry in entries:
             stored = self.read_object(key)
             seen = None if stored is None else {
                 "length": len(stored), "sha256": hashlib.sha256(stored).hexdigest()}
@@ -367,6 +384,22 @@ def make_handler(store: Store):
                 if store.args.bad_signature:
                     url = url[:-4] + ("0000" if not url.endswith("0000") else "1111")
                 self.answer(200, {"uploadUrl": url, "sliceIndex": request.get("sliceIndex"), "s3Key": key})
+            # api/v1/traces/{s}/file-object-upload-url: the key is built from
+            # the digest, {prefix}cas/files/<2>/<32>, as the trace-storage service does.
+            elif parts[:3] == ["api", "v1", "traces"] and parts[4:] == ["file-object-upload-url"]:
+                session = store.sessions.get(parts[3])
+                request = json.loads(data or b"{}")
+                digest = str(request.get("digest", ""))
+                if session is None:
+                    self.problem(404, "session_not_found")
+                    return
+                if not re.fullmatch(r"[0-9a-f]{32}", digest):
+                    self.problem(400, "invalid_file_object_digest")
+                    return
+                key = f"{session['prefix']}cas/files/{digest[:2]}/{digest}"
+                url = (store.s3_url("PUT", key) if store.args.method == "presigned-url"
+                        else Path(store.args.local_root, key).as_uri())
+                self.answer(200, {"uploadUrl": url, "s3Key": key})
             # api/v1/traces/{s}/finalize
             elif parts[:3] == ["api", "v1", "traces"] and parts[4:] == ["finalize"]:
                 if self.redirected("finalize"):

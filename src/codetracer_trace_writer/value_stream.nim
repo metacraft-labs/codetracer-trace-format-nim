@@ -332,6 +332,34 @@ proc encodeLengthPrefixedEvent*(tag: uint8, payload: openArray[byte],
   for b in payload:
     outBuf.add(b)
 
+proc appendBytes(dst: var seq[byte], src: openArray[byte]) {.inline.} =
+  ## Append `src` to `dst` with one copy. `add(seq, openArray)` copies byte
+  ## by byte with a bound check each, which dominated recorders that write
+  ## many values per step.
+  if src.len == 0:
+    return
+  let start = dst.len
+  dst.setLen(start + src.len)
+  copyMem(addr dst[start], unsafeAddr src[0], src.len)
+
+proc varintLen(v: uint64): int {.inline.} =
+  ## Bytes `encodeVarint` writes for `v`.
+  result = 1
+  var x = v shr 7
+  while x != 0:
+    inc result
+    x = x shr 7
+
+proc recordLen(values: openArray[VariableValue],
+    extraEvents: openArray[byte]): int =
+  ## The length `encodeRecord` gives the record, without encoding it.
+  if values.len > 0:
+    result = 1 + varintLen(uint64(values.len))
+    for v in values:
+      result += varintLen(v.varnameId) + varintLen(uint64(v.data.len)) +
+        v.data.len
+  result += extraEvents.len
+
 proc encodeRecord(values: openArray[VariableValue],
     extraEvents: openArray[byte], outBuf: var seq[byte]) =
   ## Encode one step's variable values as a SPEC value record.  A step with no
@@ -354,10 +382,8 @@ proc encodeRecord(values: openArray[VariableValue],
     for v in values:
       encodeVarint(v.varnameId, outBuf)
       encodeVarint(uint64(v.data.len), outBuf)
-      outBuf.add(v.data)
-  if extraEvents.len > 0:
-    for b in extraEvents:
-      outBuf.add(b)
+      outBuf.appendBytes(v.data)
+  outBuf.appendBytes(extraEvents)
 
 type
   ValueEventKind* = enum
@@ -806,11 +832,10 @@ proc writeStepValues*(ctfs: var Ctfs, w: var ValueStreamWriter,
     w.lastStepChunk = w.chunksWritten
     w.lastStepRecordStart = w.buffer.len
 
-  var rec: seq[byte] = @[]
-  encodeRecord(values, extraEvents, rec)
-  # Length-prefix the record within the chunk so the reader can index it.
-  encodeVarint(uint64(rec.len), w.buffer)
-  w.buffer.add(rec)
+  # Length-prefix the record within the chunk so the reader can index it,
+  # and encode it in place: its length is known before it is encoded.
+  encodeVarint(uint64(recordLen(values, extraEvents)), w.buffer)
+  encodeRecord(values, extraEvents, w.buffer)
   inc w.recordCount
   inc w.totalRecords
   ok()

@@ -39,11 +39,30 @@ build-shared-lib:
 # --- Test -------------------------------------------------------------
 
 # The full suite: the `test` collection of `repro.nim` (the nimble corpus and
-# the C-FFI hosts, one build edge and one execute edge each), then the part the
-# graph does not model, `test-ffi-controls`. CI runs the same two commands.
+# the C-FFI hosts, one build edge and one execute edge each), then the parts the
+# graph does not model, `test-ffi-controls` and `test-downstream-lane`. CI
+# runs the same commands.
 test:
     repro test
     just test-ffi-controls
+    just test-downstream-lane
+
+# The downstream lane's own contract (no network, no consumer is run): the
+# workflow `.github/workflows/downstream.yml` exists, runs on the mainline
+# branches, pins codetracer only by `ci/downstream/repro.lock` or a 40-hex
+# dispatch input, runs every consumer `ci/downstream/run-consumers.sh` defines
+# and never lets provisioning reset this checkout; the resolver and the
+# driver's swap guard refuse what they must. A shell suite, so the graph does
+# not model it, like the controls below.
+test-downstream-lane:
+    bash tests/test_downstream_lane.sh
+
+# Run this repository's consumers against this checkout (see AGENTS.md,
+# "Downstream lane"). Needs a sibling layout like CI's: CT_DIR is the
+# codetracer checkout beside this one.
+# ci-test-audit: covered-by downstream.yml (runs ci/downstream/run-consumers.sh once per consumer, the script this recipe wraps)
+test-downstream CT_DIR="../codetracer" *CONSUMERS="all":
+    bash ci/downstream/run-consumers.sh --ct-dir {{CT_DIR}} {{CONSUMERS}}
 
 # The must-fail controls the graph does not model. A graph node that has to fail
 # cannot be told from a broken one, so `repro.nim` leaves them out:
@@ -64,6 +83,7 @@ test-ffi-controls:
 # `codetracer_trace_format.nimble` (every `tests/test_*.nim` the package
 # declares). The checks against the Rust implementation of the format live in
 # codetracer-trace-format-conformance.
+# ci-test-audit: covered-by test (repro test runs every file of the nimble test task, which tests/test_every_test_is_listed.nim enforces; test-ffi-controls runs its FFI mutation controls)
 test-nim:
     nimble test
 
@@ -72,14 +92,15 @@ test-nim:
 # (`tests/test_managed_sender_ci_routes.nim`; the dev shell provides `minio`
 # and `python3`). The nimble `test` task and the graph's `test` collection (so
 # `just test`) run it on every host but Windows; this recipe runs it alone.
+# ci-test-audit: covered-by test (repro test runs test_managed_sender_ci_routes on Linux and macOS)
 test-managed-sender-ci-routes:
     nim c -r -d:release -p:src -o:build/test-bin/test_managed_sender_ci_routes tests/test_managed_sender_ci_routes.nim
 
 # The native tool contract of `build_writer_artifacts` (POSIX): a sibling
 # recipe that calls `buildCtPrint` with the documented `uses:` builds ct-print
-# through `repro build` in an environment with no C compiler and no zstd, one
-# that omits `zstd-dev` is refused by name, and one whose `nimDependencyDirs`
-# omits a package does not get it from the nimble path. Not in `test`: it provisions
+# through `repro build` in an environment with no C compiler and no zstd, with
+# `--noNimblePath` ahead of its `nimDependencyDirs` on the ct-print edge, and
+# one that omits `zstd-dev` is refused by name. Not in `test`: it provisions
 # its tools through Nix and takes minutes. CI's reprobuild lane runs it.
 test-native-tool-contract:
     bash tests/native_tool_contract/run.sh
@@ -100,6 +121,7 @@ test-ffi:
 
 # Benchmarks are not part of `test` — they assert throughput and are
 # machine-dependent.
+# ci-test-audit: manual-only (machine-dependent throughput thresholds; see AGENTS.md)
 bench:
     nimble bench
 
@@ -142,16 +164,35 @@ nix-build:
 
 # Entering the dev shell from another git repository must write nothing
 # there (no git hooks, no .nimble). Runs `nix develop`, so it is not part of
-# `test`, which runs inside the shell.
+# `test`, which runs inside the shell; CI runs it in its own step on linux-x64
+# (`ci-reprobuild.yml`).
 test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
 
 # `nix flake check`'s pre-commit check runs the `lint` hook in the build
-# sandbox and passes it. Builds the check, so it is not part of `test`.
+# sandbox and passes it. Builds the check, so it is not part of `test`; CI
+# runs it beside `test-dev-shell`.
 test-flake-check-lint-hook:
     bash tests/test_flake_check_lint_hook.sh
 
+# The oldest Nix that consumes this flake (2.28.5, the one reprobuild's
+# develop mode evaluates it with) reads the committed lock and locks a
+# consumer of this checkout, and the lock has no spectrum node. Runs Nix
+# itself, so it is not part of `test`; CI runs it beside `test-dev-shell`.
+test-flake-oldest-nix:
+    bash tests/test_flake_evaluates_with_oldest_nix.sh
+
+# The inherited Git authentication guard of ci/reconcile-checkout-templates.py
+# admits exactly the job credential setup-nix exports and refuses every other
+# numbered configuration. Runs the real script end to end with real Git; CI
+# runs the same file in the "Reconcile authenticated inactive checkout
+# templates" step on Linux (`ci-reprobuild.yml`).
+# ci-test-audit: covered-by ci-reprobuild.yml (the reconcile step runs ci/test-reconcile-checkout-templates.py directly)
+test-checkout-template-auth:
+    python3 ci/test-reconcile-checkout-templates.py
+
 # Check refs with hermetic scanner controls before the network observation.
+# ci-test-audit: covered-by CI refs workflow (ci-refs.yml runs both commands as its own steps)
 check-ci-refs:
     ci/check-ci-refs.sh --self-test
     ci/check-ci-refs.sh

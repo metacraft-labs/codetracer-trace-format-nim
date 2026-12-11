@@ -313,6 +313,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_qualified_interning.nim", binary: "build/test-bin/test_qualified_interning"),
   TestSpec(source: "tests/test_exec_stream.nim", binary: "build/test-bin/test_exec_stream"),
   TestSpec(source: "tests/test_value_stream.nim", binary: "build/test-bin/test_value_stream"),
+  TestSpec(source: "tests/test_value_record_round_trip.nim", binary: "build/test-bin/test_value_record_round_trip"),
   TestSpec(source: "tests/test_call_stream.nim", binary: "build/test-bin/test_call_stream"),
   TestSpec(source: "tests/test_io_event_stream.nim", binary: "build/test-bin/test_io_event_stream"),
   # RS-M1: spans.dat / spans.idx / spantype.ns writer + reader, and the

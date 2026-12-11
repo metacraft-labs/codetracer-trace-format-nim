@@ -131,14 +131,21 @@ for variable in ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_TEMPLATE_DIR
                   'GIT_CONFIG_PARAMETERS']:
     if os.environ.get(variable):
         raise RuntimeError('Inherited Git authority refused')
-# Setup installs exactly one owner-scoped job credential, in the shape
-# metacraft-github-actions git-auth/scoped-git-auth.sh (`scoped_git_auth_emit`,
-# since its 54bfe36) documents: for the owner's URL prefix, an empty
-# `http.<prefix>.extraHeader` (so a header actions/checkout persisted is not
-# sent), an empty `credential.<prefix>.helper` (so no runner helper answers for
-# the scope), then that action's own helper, which reads the job's token from
-# `$MCL_JOB_CREDENTIALS_DIR` when GitHub challenges. Nothing secret is in the
-# environment. Path selectors and any other configuration stay refused.
+# setup-nix installs the job-scoped credential as exactly three owner-scoped
+# numbered entries, in this order (metacraft-github-actions
+# git-auth/scoped-git-auth.sh, _scoped_git_auth_helper_pairs and
+# `scoped_git_auth_emit`, "THE JOB-SCOPED CREDENTIAL", since its 54bfe36): an
+# empty `http.<prefix>.extraHeader` (so a header actions/checkout persisted is
+# not sent), an empty `credential.<prefix>.helper` (so no runner helper answers
+# for the scope), then that action's own helper, which reads the job's rotating
+# token file in `$MCL_JOB_CREDENTIALS_DIR` when GitHub challenges. Admit nothing
+# else: any other key, count, order, scope or helper command could select
+# hooks, templates or a foreign credential. The helper must be the action's own
+# script, an existing regular file at a normalized path, and its credential
+# directory must be this job's. Keep the values only in task memory; path
+# selectors and additional configuration stay refused. Governed by
+# codetracer-pm spec/Testing/Trace-Nim-Checkout-Template-Constructor-Transition.md;
+# contract suite ci/test-reconcile-checkout-templates.py.
 auth_keys = {name: value for name, value in os.environ.items()
             if name == 'GIT_CONFIG_COUNT' or name.startswith('GIT_CONFIG_KEY_')
             or name.startswith('GIT_CONFIG_VALUE_')}

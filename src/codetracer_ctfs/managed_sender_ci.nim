@@ -1,7 +1,7 @@
 when defined(nimPreviewSlimSystem):
   import std/[syncio]
 
-import std/[httpclient, json, net, os, strutils, times, uri]
+import std/[httpclient, json, net, options, os, strutils, times, uri]
 when defined(posix):
   from std/posix import EINTR, ECONNREFUSED
 import ./managed_sender
@@ -224,6 +224,13 @@ proc ensureSession(backend: CodetracerCiSenderBackend,
 proc sessionObjectKey(backend: CodetracerCiSenderBackend, item: ManagedUploadObject): string =
   if item.objectKey.startsWith(backend.s3KeyPrefix):
     return item.objectKey
+  if item.kind == mukFileObject:
+    # A file object keeps its relative path, `cas/files/<2 hex>/<32 hex>`,
+    # under the session's prefix: a reader writes it to that path beside the
+    # trace, and one object per digest is the "stored once" rule.
+    let digest = item.objectKey.fileObjectDigest()
+    let relative = if digest.isSome: fileObjectRelativePath(digest.get()) else: item.objectKey
+    return backend.s3KeyPrefix.strip(leading = false, trailing = true, chars = {'/'}) & "/" & relative
   let name =
     if item.objectKey.len > 0: splitFile(item.objectKey).name & splitFile(item.objectKey).ext
     else: splitFile(item.localPath).name & splitFile(item.localPath).ext
@@ -291,12 +298,24 @@ proc putPresigned(backend: CodetracerCiSenderBackend, item: ManagedUploadObject,
   ## key it answers must be the one this sender derived: the finalize's
   ## manifest names the objects by that key.
   let fileName = objectKey.rsplit('/', maxsplit = 1)[^1]
-  let url = baseUrl(backend.config) & "/api/v1/traces/" & backend.sessionId & "/slice-upload-url"
-  let body = %*{
-    "sliceIndex": max(item.sliceIndex, 0),
-    "fileName": fileName,
-    "contentLength": data.len,
-  }
+  # A file object has its own route (`file-object-upload-url`), which takes
+  # the digest and builds `{s3KeyPrefix}cas/files/<2 hex>/<32 hex>` itself;
+  # `slice-upload-url` takes a plain file name only.
+  let fileObject = item.kind == mukFileObject
+  let url = baseUrl(backend.config) & "/api/v1/traces/" & backend.sessionId &
+    (if fileObject: "/file-object-upload-url" else: "/slice-upload-url")
+  let body =
+    if fileObject:
+      %*{
+        "digest": fileName,
+        "contentLength": data.len,
+      }
+    else:
+      %*{
+        "sliceIndex": max(item.sliceIndex, 0),
+        "fileName": fileName,
+        "contentLength": data.len,
+      }
   var uploadUrl, issuedKey: string
   try:
     let response = sendRequest(url, HttpPost, $body,
@@ -375,6 +394,13 @@ method uploadMaterializedArtifact*(backend: CodetracerCiSenderBackend,
 method uploadManifest*(backend: CodetracerCiSenderBackend,
     item: ManagedUploadObject): tuple[ok: bool, receipt: ManagedUploadReceipt, err: ManagedSenderError] =
   backend.uploadObject(item, "application/vnd.codetracer.recording-manifest+json")
+
+method uploadFileObject*(backend: CodetracerCiSenderBackend,
+    item: ManagedUploadObject): tuple[ok: bool, receipt: ManagedUploadReceipt, err: ManagedSenderError] =
+  if item.objectKey.fileObjectDigest().isNone:
+    return (false, ManagedUploadReceipt(), ManagedSenderError(retryable: false,
+      message: "a file object's key must end in cas/files/<2 hex>/<32 hex>: " & item.objectKey))
+  backend.uploadObject(item, "application/octet-stream")
 
 # The finalize body is codetracer-ci's `FinalizeUploadSessionApiRequest`; its
 # `recordingManifest` is codetracer-ci's `RecordingManifest`, and each
@@ -461,6 +487,26 @@ proc shardedSegmentJson(backend: CodetracerCiSenderBackend, segment: ShardedCtfs
     "shards": shards,
   }
 
+proc fileObjectsJson(manifest: TraceStorageManifest): JsonNode =
+  ## The recording's file objects as the trace-storage service's
+  ## `fileObjects`, each a support-file entry: its key, the path a reader writes it to beside
+  ## the trace (`relativePath`, `cas/files/<2 hex>/<32 hex>`), its length
+  ## and SHA-256, which the finalize checks against the stored object as it
+  ## checks a slice's.
+  result = newJArray()
+  for fileObject in manifest.source.fileObjects:
+    let digest = fileObject.objectId.fileObjectDigest()
+    if digest.isNone:
+      continue
+    result.add(%*{
+      "objectKey": fileObject.objectId,
+      "relativePath": fileObjectRelativePath(digest.get()),
+      "contentLength": fileObject.sizeBytes,
+      "contentHash": "sha256:" & fileObject.sha256,
+      "uploadCompletionState": fileObject.upload.ciUploadCompletionState,
+      "retentionStatus": fileObject.dataState.ciRetentionStatus,
+    })
+
 proc mcrSlicesJson(manifest: TraceStorageManifest): JsonNode =
   result = newJArray()
   if manifest.source.kind != tskSplitCtfs:
@@ -517,6 +563,7 @@ proc mcrManifestJson(backend: CodetracerCiSenderBackend, request: ManagedFinaliz
     "mcrSlices": mcrSlices,
     "shardedMcrSegments": shardedMcrSegments,
     "materializedTraceArtifacts": [],
+    "fileObjects": request.manifest.fileObjectsJson(),
     "totalSlices": request.totalSlices,
     "totalEvents": request.totalEvents,
     "createdAt": finalizedAt,
@@ -544,6 +591,11 @@ proc finalizePayloadJson*(backend: CodetracerCiSenderBackend,
 proc canFinalizeComplete(request: ManagedFinalizeRequest): bool =
   if request.totalSlices <= 0:
     return false
+  # A file object is complete like a slice, and named by its digest.
+  for fileObject in request.manifest.source.fileObjects:
+    if fileObject.objectId.fileObjectDigest().isNone or fileObject.sizeBytes == 0 or
+        fileObject.sha256.len == 0 or fileObject.upload != usUploaded:
+      return false
   if request.manifest.source.kind == tskSplitCtfs:
     if request.manifest.source.segments.len != request.totalSlices:
       return false
@@ -575,6 +627,8 @@ proc uploadedBytes(request: ManagedFinalizeRequest): uint64 =
   ## replica of a sharded recording.
   for segment in request.manifest.source.segments:
     result += segment.file.sizeBytes
+  for fileObject in request.manifest.source.fileObjects:
+    result += fileObject.sizeBytes
   for segment in request.manifest.source.shardedSegments:
     for shard in segment.shards:
       for replica in shard.replicas:

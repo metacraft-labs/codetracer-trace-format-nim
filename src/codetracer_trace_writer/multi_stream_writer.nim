@@ -1544,6 +1544,23 @@ proc registerVarname*(w: var MultiStreamTraceWriter,
 # Step registration
 # ---------------------------------------------------------------------------
 
+proc keepLastStepValues(w: var MultiStreamTraceWriter,
+    values: openArray[VariableValue], extraValueEvents: openArray[byte]) =
+  ## Keep a copy of the step's values for `amendLastStepValues`, reusing the
+  ## buffers of the previous step's copy rather than allocating new ones:
+  ## this runs once per step.
+  w.lastStepValues.setLen(values.len)
+  for i, v in values:
+    w.lastStepValues[i].varnameId = v.varnameId
+    let n = v.data.len
+    w.lastStepValues[i].data.setLen(n)
+    if n > 0:
+      copyMem(addr w.lastStepValues[i].data[0], unsafeAddr v.data[0], n)
+  w.lastStepExtraValueEvents.setLen(extraValueEvents.len)
+  if extraValueEvents.len > 0:
+    copyMem(addr w.lastStepExtraValueEvents[0], unsafeAddr extraValueEvents[0],
+      extraValueEvents.len)
+
 proc registerStep*(w: var MultiStreamTraceWriter, pathId: uint64,
     line: uint64,
     values: openArray[VariableValue],
@@ -1578,8 +1595,7 @@ proc registerStep*(w: var MultiStreamTraceWriter, pathId: uint64,
     return err("failed to write step event: " & evRes.error)
 
   # Write values parallel to this step
-  w.lastStepValues = @values
-  w.lastStepExtraValueEvents = @extraValueEvents
+  keepLastStepValues(w, values, extraValueEvents)
   let valRes = w.container.writeStepValues(w.valueWriter, values,
     extraValueEvents)
   if valRes.isErr:
@@ -1715,8 +1731,7 @@ proc registerStepWithColumn*(w: var MultiStreamTraceWriter,
   if evRes.isErr:
     return err("failed to write step event: " & evRes.error)
 
-  w.lastStepValues = @values
-  w.lastStepExtraValueEvents = @extraValueEvents
+  keepLastStepValues(w, values, extraValueEvents)
   let valRes = w.container.writeStepValues(w.valueWriter, values,
     extraValueEvents)
   if valRes.isErr:
@@ -1795,8 +1810,7 @@ proc registerColumnStep*(w: var MultiStreamTraceWriter,
   if evRes.isErr:
     return err("failed to write delta-column event: " & evRes.error)
 
-  w.lastStepValues = @values
-  w.lastStepExtraValueEvents = @extraValueEvents
+  keepLastStepValues(w, values, extraValueEvents)
   let valRes = w.container.writeStepValues(w.valueWriter, values,
     extraValueEvents)
   if valRes.isErr:
