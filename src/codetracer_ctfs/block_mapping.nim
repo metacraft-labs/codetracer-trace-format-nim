@@ -16,6 +16,7 @@ when defined(nimPreviewSlimSystem):
 import results
 import ./types
 import ./os_io
+import ./mutation_arms
 
 proc handToOs*(c: var Ctfs, offset: int, size: int): bool =
   ## Hand `size` bytes of the image at `offset` to the operating system, in
@@ -256,6 +257,16 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
       let newBlock = c.allocBlock()
       c.zeroBlock(newBlock)
       c.writePtr(currentLevelBlock, usable, newBlock)
+      # The chain pointer is a write to the level-(k-1) block, so that block
+      # is flushed here. From level 3 on it is neither the root nor the block
+      # the flush after the walk covers, and nothing writes it again: every
+      # later block of the member lies at level k or beyond. Unflushed, the
+      # pointer reached the file only while the block was still dirty from its
+      # last level-(k-1) insert; once a publication had written it since, the
+      # pointer was lost for good, close included (`ctfs-container.md` §6,
+      # "Durability"). Pinned by `tests/test_chain_pointers_reach_the_file.nim`.
+      if c.streaming and not mutated("chain-pointer-unflushed"):
+        c.flushBlock(currentLevelBlock)
       currentLevelBlock = newBlock
     else:
       currentLevelBlock = chainPtr
@@ -264,7 +275,8 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
   let res = c.navigateAndInsert(currentLevelBlock, level, idx, dataBlock, usable)
 
   # Flush the mapping block(s) when streaming so the data block pointer
-  # is visible to concurrent readers and persists in the final file.
+  # is visible to concurrent readers and persists in the final file. A chain
+  # pointer written on the way up was flushed where it was written.
   if res.isOk and c.streaming:
     c.flushBlock(rootBlock)
     if currentLevelBlock != rootBlock:

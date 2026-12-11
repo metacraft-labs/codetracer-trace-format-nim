@@ -62,6 +62,10 @@ task test, "Run all tests":
   # `writeToFile` does not refuse overwrites the container rather than one
   # stream. -d:release because one fixture is a 512-block two-level file.
   exec "nim c -r -d:release tests/test_write_null_data_block.nim"
+  # Every chain pointer of a block mapping reaches the file, levels 3 to 5
+  # included, through a publication and through close. -d:release because the
+  # level-3 member is 16 MB; its mutation arm is part of the test.
+  exec "nim c -r -d:release -d:ctfsKeyedMutation -p:src tests/test_chain_pointers_reach_the_file.nim"
   exec "nim c -r tests/test_streaming.nim"
   # The live coordination page (`ctfs-container.md` §6): its seqlock against a
   # hostile byte-splitting writer, and its lifetime (create, attach, close,

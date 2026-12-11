@@ -246,6 +246,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_container_append_ordering.nim", binary: "build/test-bin/test_container_append_ordering", defines: @["ctfsAppendFaultInjection"]),
   TestSpec(source: "tests/test_partial_tail_bounds.nim", binary: "build/test-bin/test_partial_tail_bounds"),
   TestSpec(source: "tests/test_write_null_data_block.nim", binary: "build/test-bin/test_write_null_data_block"),
+  TestSpec(source: "tests/test_chain_pointers_reach_the_file.nim", binary: "build/test-bin/test_chain_pointers_reach_the_file", defines: @["ctfsKeyedMutation"]),
   TestSpec(source: "tests/test_trace_reader_null_mapping_root.nim", binary: "build/test-bin/test_trace_reader_null_mapping_root"),
   TestSpec(source: "tests/test_streaming.nim", binary: "build/test-bin/test_streaming"),
   TestSpec(source: "tests/test_live_page_torn.nim", binary: "build/test-bin/test_live_page_torn"),
