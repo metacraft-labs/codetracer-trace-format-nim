@@ -264,8 +264,10 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
       # pointer reached the file only while the block was still dirty from its
       # last level-(k-1) insert; once a publication had written it since, the
       # pointer was lost for good, close included (`ctfs-container.md` §6,
-      # "Durability"). Pinned by `tests/test_chain_pointers_reach_the_file.nim`.
-      if c.streaming and not mutated("chain-pointer-unflushed"):
+      # "Durability"). Pinned by `tests/test_chain_pointers_reach_the_file.nim`,
+      # whose mutation arm drops this flush where nothing else makes it.
+      if c.streaming and
+          not (level >= 3 and mutated("chain-pointer-unflushed")):
         c.flushBlock(currentLevelBlock)
       currentLevelBlock = newBlock
     else:

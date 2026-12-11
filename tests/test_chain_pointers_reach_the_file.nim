@@ -30,17 +30,22 @@
 ##     and after close (a reopened container), and after close it must be
 ##     byte-identical to the writer's image.
 ##   * `sparseChain`: levels 3, 4 and 5, at every block size. A dense member
-##     that needs level 4 holds 127 + 127² + 127³ blocks even at 1 KiB, over
-##     2 GiB, and the writer keeps its image in memory, so these are placed
-##     through `insertDataBlock` directly: only the first block index of each
-##     level, the insert that creates that level's chain block, with a
-##     publication after each. A pointer may be null only at the first index
-##     it covers (§4, "Null pointers during allocation"), so this is the same
-##     chain a dense member builds, block for block.
+##     that needs level 4 holds more than 127 + 127² + 127³ blocks even at
+##     1 KiB, over 2 GB, and the writer keeps its image in memory, so these
+##     are placed through `insertDataBlock` directly: only the first block
+##     index of each level, the insert that creates that level's chain block,
+##     with a publication after each. A pointer may be null only at the first
+##     index it covers (§4, "Null pointers during allocation"), so these are
+##     the inserts that create the chain of a dense member too; only the block
+##     numbers differ.
 ##
 ## The mutation arm `chain-pointer-unflushed` drops the flush of the block
-## that receives a chain pointer, and this test must fail on it (exit 3 from
-## the arm's child).
+## that receives a chain pointer from level 3 on, the writes nothing else
+## flushes, and this test must fail on it (exit 3 from the arm's child, which
+## also reports how many such writes ran mutated).
+
+when not defined(ctfsKeyedMutation):
+  {.error: "build this test with -d:ctfsKeyedMutation: its mutation arm is part of it".}
 
 import std/[os, osproc]
 import results
@@ -99,13 +104,17 @@ proc denseLevel3Member(): string =
   # Up to the last block level 2 maps, then a publication: the level-2 block
   # reaches the file and is clean again.
   let head = pattern(int(level3Start) * int(bs), 1)
-  if c.writeToFile(f, head).isErr: fail("the level-2 part did not write")
+  let wroteHead = c.writeToFile(f, head)
+  if wroteHead.isErr:
+    fail("the level-2 part did not write: " & wroteHead.error)
   c.publish()
   if c.ioFailure.len > 0: fail("publication failed: " & c.ioFailure)
   # Across into level 3, then a publication. Crossing writes the level-2
   # block's chain pointer.
   let tail = pattern(5 * int(bs) + 300, 2)
-  if c.writeToFile(f, tail).isErr: fail("the level-3 part did not write")
+  let wroteTail = c.writeToFile(f, tail)
+  if wroteTail.isErr:
+    fail("the level-3 part did not write: " & wroteTail.error)
   c.publish()
   if c.ioFailure.len > 0: fail("publication failed: " & c.ioFailure)
   let whole = head & tail
@@ -231,8 +240,6 @@ when isMainModule:
     echo "  arm ", args[1], ": fired ", fired, "; ",
       (if msg.len > 0: "caught: " & msg else: "NOT caught")
     quit(if fired == 0: 5 elif msg.len > 0: 3 else: 4)
-  when not defined(ctfsKeyedMutation):
-    {.error: "build this test with -d:ctfsKeyedMutation: its mutation arm is part of it".}
   let msg = check()
   if msg.len > 0:
     echo "FAIL: ", msg
