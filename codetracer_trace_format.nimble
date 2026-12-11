@@ -367,6 +367,9 @@ task test, "Run all tests":
   # as line 1, and the reader's refusals.
   exec "nim c -r -d:release -p:src tests/test_step_map_v2.nim"
   exec "nim c -r -p:src tests/test_partial_trace_cache.nim"
+  # A file-backed cache writes a .ctp whose blocks.dat slots and
+  # (remote_block, slot) presence.idx another reader can use.
+  exec "nim c -r -p:src tests/test_partial_trace_cache_ctp.nim"
   exec "nim c -r -d:release -p:src tests/test_ram_cache.nim"
   exec "nim c -r -d:release -p:src tests/test_file_access.nim"
   exec "nim c -r -p:src tests/test_split_trace.nim"
