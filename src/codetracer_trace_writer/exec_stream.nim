@@ -39,6 +39,25 @@
 ##   2. Decompress chunk at offsets[chunk]
 ##   3. Decode forward, scanning N % chunk_size events to the target
 ##
+## # Bounds
+##
+## Every size and count the reader takes from the file is checked before
+## anything is sized from it, and a refusal is an `ExecChunkError` (in the
+## `string` the public procs return, its `$`), never a defect:
+##
+## - ``chunk_size`` is at most `MaxExecChunkRecords`, and no chunk may hold
+##   more records than it, so decoding one chunk allocates for at most that
+##   many records;
+## - every offset in ``steps.idx`` lies within ``steps.dat`` and none goes
+##   backwards, and every chunk but the last is long enough to hold
+##   ``chunk_size`` records, so the record count the index implies is bounded
+##   by the bytes behind it;
+## - a chunk's content — the size its zstd frame declares, or its length when
+##   it is stored as its content — is at most `MaxExecChunkContentBytes`, the
+##   limit this reader states (`internal-files.md` §"Chunking and compression
+##   of the runtime streams"), and a declared size is at most what the
+##   frame's own bytes can inflate to (`MaxZstdExpansion`).
+##
 import std/bitops
 import results
 import ../codetracer_ctfs/types
@@ -55,6 +74,64 @@ import ./varint
 const
   DefaultExecChunkSize* = 4096  ## events per chunk
   ExecCompressionLevel = 3
+
+  MaxExecChunkRecords* = 1 shl 20
+    ## The largest ``chunk_size`` a ``steps.idx`` may declare, and so the most
+    ## records one chunk may hold: 256 times the 4096 the spec has writers
+    ## use. Decoding a chunk allocates per record (`readChunkEvents`,
+    ## `chunkPositions`), so this bounds what one chunk can make a reader
+    ## allocate however its records are packed.
+
+  MaxExecChunkContentBytes* = 64 * 1024 * 1024
+    ## The limit this reader states on a ``steps.dat`` chunk's content: what
+    ## a chunk's zstd frame may declare that it inflates to, and what a chunk
+    ## stored as its content (a compact container) may hold. 4096 position
+    ## steps take 8-16 KiB, so this leaves room for chunks of long raise
+    ## messages. A chunk that declares more is refused, naming this limit,
+    ## before anything is allocated for it.
+
+  MinStepRecordBytes = 2
+    ## The fewest bytes a step record takes: its tag and a one-byte varint.
+
+  MaxZstdExpansion = 32768
+    ## How many times its own size a zstd frame can inflate to, at most: a
+    ## block holds at most 128 KiB of content and takes at least 4 bytes (a
+    ## 3-byte header and the byte an RLE block repeats; RFC 8878 §3.1.1.2),
+    ## and the frame header takes bytes of its own.
+
+type
+  ExecChunkErrorKind* = enum
+    eckMalformed
+      ## Not a steps stream: an index too short for its header or ending in
+      ## a partial entry, a ``chunk_size`` of 0, a chunk that is not a zstd
+      ## frame declaring its content size, or that does not inflate, a record
+      ## that does not decode.
+    eckOutOfBounds
+      ## A size, offset or count the file gives that the bytes it describes
+      ## cannot hold: an offset past the end of ``steps.dat`` or before the
+      ## one before it, a chunk too short for the records the index says it
+      ## holds, a declared content size out of proportion to its frame, a
+      ## chunk holding more records than ``chunk_size``.
+    eckTooLarge
+      ## A resource error: a size above a limit this reader states
+      ## (`MaxExecChunkRecords`, `MaxExecChunkContentBytes`), or a record
+      ## count too large to address.
+
+  ExecChunkError* = object
+    ## Why a steps stream, or one of its chunks, is refused.
+    kind*: ExecChunkErrorKind
+    msg*: string
+
+  StepsIndex* = object
+    ## A ``steps.idx`` parsed by `parseStepsIndex`, every field checked
+    ## against the ``steps.dat`` it indexes.
+    chunkSize*: uint32
+    offsets*: seq[uint64]
+
+proc `$`*(e: ExecChunkError): string = $e.kind & ": " & e.msg
+
+proc chunkErr(kind: ExecChunkErrorKind, msg: string): ExecChunkError {.noinline.} =
+  ExecChunkError(kind: kind, msg: msg)
 
 type
   ExecChunkMeta = object
@@ -157,6 +234,10 @@ proc initExecStreamWriter*(ctfs: var Ctfs,
   ## Creates steps.dat and steps.idx files.
   if chunkSize <= 0:
     return err("chunkSize must be positive")
+  if chunkSize > MaxExecChunkRecords:
+    # A reader refuses a larger chunk_size, so it is never written.
+    return err("chunkSize " & $chunkSize & " is above MaxExecChunkRecords (" &
+      $MaxExecChunkRecords & ")")
 
   let datRes = ctfs.addFile("steps.dat")
   if datRes.isErr:
@@ -330,14 +411,114 @@ proc totalEvents*(w: ExecStreamWriter): uint64 = w.totalEvents
 # Reader
 # ---------------------------------------------------------------------------
 
-proc countSpecChunkRecords(raw: openArray[byte],
-    allowSourceReload: bool): Result[int, string] =
+proc parseStepsIndex*(idx: openArray[byte], dataLen: int,
+    stored: bool): Result[StepsIndex, ExecChunkError] =
+  ## Parse ``steps.idx`` (``[chunk_size: u32][offset_0: u64]...``) for a
+  ## ``steps.dat`` of ``dataLen`` bytes, checking every field before anything
+  ## is sized from it: ``chunk_size`` is 1 to `MaxExecChunkRecords`; no
+  ## offset is past the end of ``steps.dat`` or before the one before it, so
+  ## every offset converts to an ``int``; and every chunk but the last is long
+  ## enough to hold ``chunk_size`` records — as its content when the chunks
+  ## are ``stored`` as their content, as a zstd frame (`MaxZstdExpansion`)
+  ## otherwise — so the record count the index implies (`totalEvents`) is
+  ## bounded by the bytes behind it.
+  if idx.len < 4:
+    return err(chunkErr(eckMalformed,
+      "steps.idx too small for chunk_size header"))
+  let chunkSize = uint32(idx[0]) or (uint32(idx[1]) shl 8) or
+    (uint32(idx[2]) shl 16) or (uint32(idx[3]) shl 24)
+  if chunkSize == 0:
+    return err(chunkErr(eckMalformed, "chunkSize in steps.idx is 0"))
+  if chunkSize > uint32(MaxExecChunkRecords):
+    return err(chunkErr(eckTooLarge, "steps.idx declares a chunk_size of " &
+      $chunkSize & " records, above this reader's limit of " &
+      $MaxExecChunkRecords & " (MaxExecChunkRecords)"))
+  if (idx.len - 4) mod 8 != 0:
+    return err(chunkErr(eckMalformed,
+      "steps.idx has trailing bytes in offset region"))
+  # The fewest bytes a chunk of `chunkSize` records takes in steps.dat.
+  let minContent = uint64(chunkSize) * MinStepRecordBytes
+  let minChunk =
+    if stored: minContent
+    else: (minContent + MaxZstdExpansion - 1) div MaxZstdExpansion
+  let numChunks = (idx.len - 4) div 8
+  var offsets = newSeqUninit[uint64](numChunks)  # every entry written below
+  for i in 0 ..< numChunks:
+    var v = 0'u64
+    for j in 0 ..< 8:
+      v = v or (uint64(idx[4 + i * 8 + j]) shl (8 * j))
+    if v > uint64(dataLen):
+      return err(chunkErr(eckOutOfBounds, "steps.idx: chunk " & $i &
+        " starts at offset " & $v & ", past the " & $dataLen &
+        " bytes of steps.dat"))
+    if i > 0:
+      if v < offsets[i - 1]:
+        return err(chunkErr(eckOutOfBounds, "steps.idx: chunk " & $i &
+          " starts at offset " & $v & ", before chunk " & $(i - 1) &
+          " at " & $offsets[i - 1]))
+      if v - offsets[i - 1] < minChunk:
+        return err(chunkErr(eckOutOfBounds, "steps.idx: chunk " & $(i - 1) &
+          " is " & $(v - offsets[i - 1]) & " bytes, too few to hold the " &
+          $chunkSize & " records its chunk_size says every chunk but the " &
+          "last holds"))
+    offsets[i] = v
+  ok(StepsIndex(chunkSize: chunkSize, offsets: move offsets))
+
+proc chunkContentLen*(chunk: openArray[byte], stored: bool,
+    chunkIdx: int): Result[int, ExecChunkError] =
+  ## How many bytes chunk ``chunkIdx``'s content takes, checked before
+  ## anything is allocated for it. A chunk ``stored`` as its content (a
+  ## compact container) is its own length. Otherwise ``chunk`` is a zstd
+  ## frame, which must declare its content size (`internal-files.md`
+  ## §"Chunking and compression of the runtime streams"); the declaration is
+  ## refused above `MaxExecChunkContentBytes`, and above `MaxZstdExpansion`
+  ## times the frame's own bytes, which no zstd frame inflates to.
+  if chunk.len == 0:
+    return err(chunkErr(eckMalformed,
+      "steps.dat chunk " & $chunkIdx & " has zero compressed size"))
+  if stored:
+    if chunk.len > MaxExecChunkContentBytes:
+      return err(chunkErr(eckTooLarge, "steps.dat chunk " & $chunkIdx &
+        " stores " & $chunk.len & " bytes of content, above this reader's " &
+        "limit of " & $MaxExecChunkContentBytes &
+        " (MaxExecChunkContentBytes)"))
+    return ok(chunk.len)
+  let declared = uint64(ZSTD_getFrameContentSize(unsafeAddr chunk[0],
+    csize_t(chunk.len)))
+  if declared == uint64(ZSTD_CONTENTSIZE_UNKNOWN) or
+      declared == uint64(ZSTD_CONTENTSIZE_ERROR):
+    return err(chunkErr(eckMalformed,
+      "cannot determine decompressed size for steps.dat chunk " & $chunkIdx))
+  if declared > uint64(MaxExecChunkContentBytes):
+    return err(chunkErr(eckTooLarge, "steps.dat chunk " & $chunkIdx &
+      " declares " & $declared & " bytes of content, above this reader's " &
+      "limit of " & $MaxExecChunkContentBytes & " (MaxExecChunkContentBytes)"))
+  if (declared + MaxZstdExpansion - 1) div MaxZstdExpansion > uint64(chunk.len):
+    return err(chunkErr(eckOutOfBounds, "steps.dat chunk " & $chunkIdx &
+      " declares " & $declared & " bytes of content, more than its " &
+      $chunk.len & " bytes can inflate to (" & $MaxZstdExpansion &
+      " times their size)"))
+  ok(int(declared))
+
+proc overfullChunk(chunkIdx: int, chunkSize: uint32): ExecChunkError {.noinline.} =
+  ## The refusal of chunk ``chunkIdx`` once it is found to hold a record past
+  ## its ``chunkSize``-th.
+  chunkErr(eckOutOfBounds, "steps.dat chunk " & $chunkIdx &
+    " holds more than the " & $chunkSize & " records chunk_size allows")
+
+proc countSpecChunkRecords(raw: openArray[byte], chunkIdx: int,
+    chunkSize: uint32, allowSourceReload: bool): Result[int, ExecChunkError] =
   var pos = 0
   var count = 0
+  var decoded = 0
   while pos < raw.len:
+    if decoded >= int(chunkSize):
+      return err(overfullChunk(chunkIdx, chunkSize))
+    inc decoded
     let ev = decodeStepEvent(raw, pos, allowSourceReload)
     if ev.isErr:
-      return err("failed to count records in last step chunk: " & ev.unsafeError)
+      return err(chunkErr(eckMalformed,
+        "failed to count records in last step chunk: " & ev.unsafeError))
     # FALSIFIER (``gdh2FalsifyUncountedMarker``,
     # gdh2_reload_marker_round_trips): treat the reload marker as "not a
     # record" while still consuming its bytes.  This is the SHORTER,
@@ -353,91 +534,90 @@ proc countSpecChunkRecords(raw: openArray[byte],
       inc count
   ok(count)
 
-proc decodeSpecChunkRecordCount(compressed: openArray[byte],
-    allowSourceReload: bool, stored: bool): Result[int, string] =
+proc decodeSpecChunkRecordCount(chunk: openArray[byte], chunkIdx: int,
+    chunkSize: uint32, allowSourceReload: bool,
+    stored: bool): Result[int, ExecChunkError] =
   ## Count a SPEC-layout chunk's (header-less payload) records by decoding
   ## forward to the end of the chunk, decompressing it first unless it is
   ## ``stored`` as its content (a compact container, `ctfs-container.md`
   ## §1f).  Used to recover the last chunk's record count (the SPEC
   ## ``steps.idx`` carries no ``total_events``), mirroring the Rust
-  ## ``StepStreamReader::open`` logic.
+  ## ``StepStreamReader::open`` logic. The content is sized by
+  ## `chunkContentLen`, and a chunk holding more than ``chunkSize`` records
+  ## is refused.
+  let contentLen = ? chunkContentLen(chunk, stored, chunkIdx)
   if stored:
-    if compressed.len == 0:
-      return err("step chunk is empty")
-    return countSpecChunkRecords(compressed, allowSourceReload)
-  if compressed.len == 0:
-    return err("step chunk has zero compressed size")
-  let frameSize = ZSTD_getFrameContentSize(
-    unsafeAddr compressed[0], csize_t(compressed.len))
-  if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
-    return err("cannot determine decompressed size for last step chunk")
-  var raw = newSeqUninit[byte](int(frameSize))  # written by the inflate
+    return countSpecChunkRecords(chunk, chunkIdx, chunkSize, allowSourceReload)
+  var raw = newSeqUninit[byte](contentLen)  # written by the inflate
   let decompSize = zstdDecompressShared(
-    if raw.len > 0: addr raw[0] else: nil, csize_t(frameSize),
-    unsafeAddr compressed[0], csize_t(compressed.len))
+    if raw.len > 0: addr raw[0] else: nil, csize_t(contentLen),
+    unsafeAddr chunk[0], csize_t(chunk.len))
   if ZSTD_isError(decompSize) != 0:
-    return err("zstd decompress failed for last step chunk: " &
-      $ZSTD_getErrorName(decompSize))
+    return err(chunkErr(eckMalformed,
+      "zstd decompress failed for last step chunk: " &
+      $ZSTD_getErrorName(decompSize)))
   raw.setLen(int(decompSize))
-  countSpecChunkRecords(raw, allowSourceReload)
+  countSpecChunkRecords(raw, chunkIdx, chunkSize, allowSourceReload)
+
+proc lastChunkRecords(data: MemberView, offsets: openArray[uint64],
+    chunkSize: uint32, stored, allowSourceReload: bool,
+    scratch: var seq[byte]): Result[int, string] =
+  ## How many records the last chunk ``offsets`` names holds, decoding it.
+  ## The offsets have been checked by `parseStepsIndex`.
+  let last = offsets.len - 1
+  let startOff = int(offsets[last])
+  let endOff = ? chunkEnd(data, offsets, last, stored, scratch)
+  if startOff > endOff or endOff > data.len:
+    return err("last chunk offset past end of steps.dat")
+  var count = 0
+  data.ensureLoaded(startOff, endOff - startOff)
+  data.withSpan(startOff, endOff - startOff, scratch, frame):
+    let counted = decodeSpecChunkRecordCount(frame, last, chunkSize,
+      allowSourceReload, stored)
+    if counted.isErr:
+      return err($counted.error)
+    count = counted.unsafeGet()
+  ok(count)
+
+proc totalRecords(lastChunk: int, chunkSize: uint32,
+    lastCount: int): Result[uint64, string] =
+  ## The record count of a stream whose chunks before ``lastChunk`` hold
+  ## ``chunkSize`` records each and whose last holds ``lastCount``, refused
+  ## when it does not fit an ``int``, which its readers index it with.
+  if uint64(lastChunk) > (uint64(high(int)) - uint64(lastCount)) div
+      uint64(chunkSize):
+    return err($chunkErr(eckTooLarge, "steps.idx: " & $lastChunk &
+      " chunks of " & $chunkSize & " records are more records than " &
+      "this reader can address"))
+  ok(uint64(lastChunk) * uint64(chunkSize) + uint64(lastCount))
 
 proc openExecStream(datData: sink MemberView, idxData: seq[byte],
     stored: bool, cacheBytes: uint64,
     allowSourceReload: bool): Result[ExecStreamReader, string] =
   ## The reader of a `steps.dat` (held in place) and its parsed `steps.idx`.
-  if idxData.len < 4:
-    return err("index file too small for chunk_size header")
-
-  var cs4: array[4, byte]
-  for i in 0 ..< 4:
-    cs4[i] = idxData[i]
-  let chunkSize = fromBytesLE(uint32, cs4)
-  if chunkSize == 0:
-    return err("chunkSize in index is 0")
-
-  var offsets: seq[uint64]
-  var totalEvents: uint64
-  # Index layout: [chunk_size: u32][offset_0: u64]...
-  let offsetRegionBytes = idxData.len - 4
-  if offsetRegionBytes mod 8 != 0:
-    return err("index file has trailing bytes in offset region")
-  let numChunks = offsetRegionBytes div 8
-  offsets = newSeq[uint64](numChunks)
-  for i in 0 ..< numChunks:
-    var o8: array[8, byte]
-    for j in 0 ..< 8:
-      o8[j] = idxData[4 + i * 8 + j]
-    offsets[i] = fromBytesLE(uint64, o8)
+  let parsed = parseStepsIndex(idxData, datData.len, stored)
+  if parsed.isErr:
+    return err($parsed.error)
+  var index = parsed.get()
 
   # Recover total_events: all chunks but the last hold exactly chunk_size
   # records; the last holds whatever decodes out of it (Rust parity).
-  if numChunks == 0:
-    totalEvents = 0
-  else:
-    let lastChunk = numChunks - 1
-    let startOff = int(offsets[lastChunk])
-    if startOff > datData.len:
-      return err("last chunk offset past end of steps.dat")
+  var totalEvents = 0'u64
+  if index.offsets.len > 0:
     var frameScratch: seq[byte]
-    let endOff = ? chunkEnd(datData, offsets, lastChunk, stored, frameScratch)
-    if startOff > endOff:
-      return err("last chunk offset past end of steps.dat")
-    var scratch: seq[byte]
-    var lastCount = 0
-    datData.ensureLoaded(startOff, endOff - startOff)
-    datData.withSpan(startOff, endOff - startOff, scratch, frame):
-      lastCount = ?decodeSpecChunkRecordCount(frame, allowSourceReload,
-        stored)
-    totalEvents = uint64(lastChunk) * uint64(chunkSize) + uint64(lastCount)
+    let lastCount = ? lastChunkRecords(datData, index.offsets,
+      index.chunkSize, stored, allowSourceReload, frameScratch)
+    totalEvents = ? totalRecords(index.offsets.len - 1, index.chunkSize,
+      lastCount)
 
   # Sized before `offsets` is handed to the reader: a field initialiser that
   # reads `offsets` after the one that takes it may see it moved out, and a
   # cache sized for no chunks misses on every read.
-  var cache = initChunkCache[ExecChunkMeta](offsets.len, cacheBytes)
+  var cache = initChunkCache[ExecChunkMeta](index.offsets.len, cacheBytes)
   ok(ExecStreamReader(
     data: move datData,
-    chunkSize: chunkSize,
-    offsets: move offsets,
+    chunkSize: index.chunkSize,
+    offsets: move index.offsets,
     totalEventsVal: totalEvents,
     cache: move cache,
     allowSourceReload: allowSourceReload,
@@ -496,36 +676,24 @@ proc refresh*(r: var ExecStreamReader, image: ContainerImage,
   if idxView.isErr:
     return err("failed to read steps.idx: " & idxView.unsafeError)
   let idx = ? idxView.unsafeGet().contents()
-  if idx.len < 4:
-    return err("steps.idx too small for chunk_size header")
-  let chunkSize = int(uint32(idx[0]) or (uint32(idx[1]) shl 8) or
-    (uint32(idx[2]) shl 16) or (uint32(idx[3]) shl 24))
-  if (idx.len - 4) mod 8 != 0:
-    return err("steps.idx has trailing bytes in offset region")
-  let numChunks = (idx.len - 4) div 8
-  var offsets = newSeqUninit[uint64](numChunks)
-  for i in 0 ..< numChunks:
-    var v = 0'u64
-    for j in 0 ..< 8:
-      v = v or (uint64(idx[4 + i * 8 + j]) shl (8 * j))
-    offsets[i] = v
   var data = dat.unsafeGet()
-  ? checkExtends("steps", int(r.chunkSize), r.offsets, chunkSize, offsets,
-    data.len)
+  # Checked before `checkExtends`, which converts the last offset to an int.
+  let parsed = parseStepsIndex(idx, data.len, r.stored)
+  if parsed.isErr:
+    return err($parsed.error)
+  var index = parsed.get()
+  let numChunks = index.offsets.len
+  ? checkExtends("steps", int(r.chunkSize), r.offsets, int(index.chunkSize),
+    index.offsets, data.len)
   if numChunks != r.offsets.len:
-    let last = numChunks - 1
-    let startOff = int(offsets[last])
-    let endOff = ? chunkEnd(data, offsets, last, r.stored, r.frameScratch)
-    var lastCount = 0
-    data.ensureLoaded(startOff, endOff - startOff)
-    data.withSpan(startOff, endOff - startOff, r.frameScratch, frame):
-      lastCount = ? decodeSpecChunkRecordCount(frame, r.allowSourceReload,
-        r.stored)
+    let lastCount = ? lastChunkRecords(data, index.offsets, index.chunkSize,
+      r.stored, r.allowSourceReload, r.frameScratch)
     inc r.chunkDecompressions
-    r.totalEventsVal = uint64(last) * uint64(chunkSize) + uint64(lastCount)
+    r.totalEventsVal = ? totalRecords(numChunks - 1, index.chunkSize,
+      lastCount)
     r.cache.grow(numChunks)
   r.data = move data
-  r.offsets = move offsets
+  r.offsets = move index.offsets
   ok()
 
 proc totalEvents*(r: ExecStreamReader): uint64 = r.totalEventsVal
@@ -556,11 +724,20 @@ proc advanceCursor(ev: StepEvent, i: int, chunkIdx: int, cursor: var uint64,
         "be relative to")
       return false
     let d = if ev.kind == sekDeltaStep: ev.lineDelta else: ev.columnDelta
-    let p = int64(cursor) + d
-    if p < 0:
-      why = positionRefusal(chunkIdx, i, " resolves to a negative position")
-      return false
-    cursor = uint64(p)
+    # In uint64, checked: the cursor is whatever an AbsoluteStep carried, so
+    # it need not fit an int64, and a delta from it may leave the u64 range.
+    if d >= 0:
+      if uint64(d) > high(uint64) - cursor:
+        why = positionRefusal(chunkIdx, i,
+          " resolves past the largest position, 2^64 - 1")
+        return false
+      cursor += uint64(d)
+    else:
+      let back = uint64(-(d + 1)) + 1  # |d|, also for low(int64)
+      if back > cursor:
+        why = positionRefusal(chunkIdx, i, " resolves to a negative position")
+        return false
+      cursor -= back
   else:
     discard
   true
@@ -602,26 +779,29 @@ proc chunkSlot(r: var ExecStreamReader,
     return err("chunk " & $chunkIdx & " has zero compressed size")
   r.data.ensureLoaded(int(startOff), int(compressedLen))
   let frame = r.data.span(int(startOff), int(compressedLen), r.frameScratch)
+  # Sized and checked against the reader's limit before any slot is filled.
+  let sized = chunkContentLen(frame.toOpenArray(0, int(compressedLen) - 1),
+    r.stored, chunkIdx)
+  if sized.isErr:
+    return err($sized.error)
+  let contentLen = sized.unsafeGet()
 
   if r.stored:
     let slot = r.cache.acquire()
-    r.cache.prepare(slot, int(compressedLen))
-    copyMem(addr r.cache.data(slot)[0], frame, int(compressedLen))
+    r.cache.prepare(slot, contentLen)
+    copyMem(addr r.cache.data(slot)[0], frame, contentLen)
     return r.commitChunk(slot, chunkIdx)
 
-  let frameSize = ZSTD_getFrameContentSize(frame, csize_t(compressedLen))
-  if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
-    return err("cannot determine decompressed size for chunk " & $chunkIdx)
-  if frameSize == 0:
+  if contentLen == 0:
     # The writer never emits an empty chunk, so this is a malformed stream.
     # Guard it explicitly: cache slots start empty, so taking `addr data[0]`
     # below would index past the end.
     return err("chunk " & $chunkIdx & " decompresses to zero bytes")
 
   let slot = r.cache.acquire()
-  r.cache.prepare(slot, int(frameSize))
+  r.cache.prepare(slot, contentLen)
   let decompSize = zstdDecompressShared(
-    addr r.cache.data(slot)[0], csize_t(frameSize),
+    addr r.cache.data(slot)[0], csize_t(contentLen),
     frame, csize_t(compressedLen))
 
   if ZSTD_isError(decompSize) != 0:
@@ -645,6 +825,10 @@ proc decodeNext(r: var ExecStreamReader, slot: int,
   let mp = addr r.cache.meta(slot)
   template m: untyped = mp[]
   let i = m.known
+  if i >= int(r.chunkSize):
+    # A record past the chunk_size-th: what a read of the chunk allocates
+    # per record stays bounded by chunk_size.
+    return err($overfullChunk(chunkIdx, r.chunkSize))
   var pos = m.nextPos
   # Decoded into the result, which is returned as it is.
   result = decodeStepEventHot(r.cache.data(slot), pos, r.allowSourceReload)

@@ -247,8 +247,11 @@ proc decodeOtherStepEvent(data: openArray[byte], pos: var int,
   of TagRaise:
     let typeId = varintOrReturn(data, pos)
     let msgLen = varintOrReturn(data, pos)
-    if pos + int(msgLen) > data.len:
-      return err("raise message truncated")
+    # Bounded while still a uint64: a length of 2^63 or more does not
+    # convert to an int, and one near high(int) overflows `pos + len`.
+    if msgLen > uint64(data.len - pos):
+      return err("raise message truncated: its length " & $msgLen &
+        " runs past the " & $(data.len - pos) & " bytes left in the chunk")
     var msg = newSeq[byte](int(msgLen))
     for i in 0 ..< int(msgLen):
       msg[i] = data[pos + i]
@@ -274,8 +277,9 @@ proc decodeOtherStepEvent(data: openArray[byte], pos: var int,
     let count = varintOrReturn(data, pos)
     # A count is a length prefix read off the wire, so it is bounded
     # against the bytes that remain before anything is allocated: the
-    # smallest possible change record is three one-byte varints.
-    if int(count) > (data.len - pos) div 3:
+    # smallest possible change record is three one-byte varints. Compared as
+    # a uint64, which a count of 2^63 or more does not convert out of.
+    if count > uint64((data.len - pos) div 3):
       return err("source reload marker claims " & $count &
         " changed files, more than the remaining " & $(data.len - pos) &
         " bytes of the chunk can hold")

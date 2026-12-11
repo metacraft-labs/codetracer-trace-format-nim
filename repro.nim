@@ -313,6 +313,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_interning_table_set.nim", binary: "build/test-bin/test_interning_table_set"),
   TestSpec(source: "tests/test_qualified_interning.nim", binary: "build/test-bin/test_qualified_interning"),
   TestSpec(source: "tests/test_exec_stream.nim", binary: "build/test-bin/test_exec_stream"),
+  TestSpec(source: "tests/test_exec_stream_bounds.nim", binary: "build/test-bin/test_exec_stream_bounds"),
   TestSpec(source: "tests/test_value_stream.nim", binary: "build/test-bin/test_value_stream"),
   TestSpec(source: "tests/test_value_record_round_trip.nim", binary: "build/test-bin/test_value_record_round_trip"),
   TestSpec(source: "tests/test_call_stream.nim", binary: "build/test-bin/test_call_stream"),

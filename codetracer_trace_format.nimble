@@ -203,6 +203,9 @@ task test, "Run all tests":
   exec "nim c -r -p:src tests/test_interning_table_set.nim"
   exec "nim c -r -p:src tests/test_qualified_interning.nim"
   exec "nim c -r -p:src tests/test_exec_stream.nim"
+  # Every size and count the steps reader takes from a container is bounded
+  # before anything is sized from it; a seeded fuzz pass and a control.
+  exec "nim c -r -d:release -p:src tests/test_exec_stream_bounds.nim"
   # The normative AbsoluteStep/DeltaStep rule and the reader's refusal of a
   # delta before a chunk's first AbsoluteStep.
   exec "nim c -r -d:release -p:src tests/test_step_encoding_rule.nim"
