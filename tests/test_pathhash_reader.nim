@@ -192,6 +192,31 @@ proc test_shared_interning_writer_cannot_enable_hashes() =
   check(not hasInternalFile(ctfs.toBytes(), PathHashMember, maxEntries),
     "a shared-interning writer writes no pathhash.dat")
 
+proc test_failed_member_does_not_fail_the_recording() =
+  # The member is best-effort. Here its creation fails (another member already
+  # holds the name): every registration still succeeds, the writer's own path
+  # list stays in step with paths.dat, the failure is reported, and the trace
+  # reads with no hash for any path.
+  var ctfs = createCtfs()
+  discard ctfs.addFile(PathHashMember).get()
+  var w = initMultiStreamWriterAttached(addr ctfs, "failing").get()
+  check(w.enablePathHashes().isOk, "enablePathHashes")
+  let a = w.registerPath("/src/a.py")
+  let b = w.registerPath("/src/b.py")
+  let again = w.registerPath("/src/a.py")
+  check(a.isOk and b.isOk and again.isOk and again.get() == a.get(),
+    "registrations must succeed when the hash member cannot be written")
+  check(w.registerStep(b.get(), 1, @[]).isOk, "registerStep")
+  check(w.pathHashFailure().len > 0 and PathHashMember in w.pathHashFailure(),
+    "the failure must be reported, naming pathhash.dat")
+  check(w.close().isOk, "close")
+  let r = openNewTraceFromBytes(ctfs.toBytes())
+  check(r.isOk, "the trace must open: " & (if r.isErr: r.error else: ""))
+  check(r.get().pathCount() == 2, "both paths are in the trace")
+  for id in 0'u64 .. 1'u64:
+    let h = r.get().pathHash(id)
+    check(h.isOk and h.get().isNone, "path " & $id & " has no hash")
+
 proc test_unknown_kind_is_refused_by_record() =
   var bad = hashSourceContent("x")
   bad.kind = 7
@@ -211,6 +236,7 @@ test_counts_that_differ_read_as_a_prefix()
 test_partial_record_is_refused()
 test_kind_zero_with_a_hash_is_refused_by_record()
 test_shared_interning_writer_cannot_enable_hashes()
+test_failed_member_does_not_fail_the_recording()
 test_unknown_kind_is_refused_by_record()
 removeDir(workDir)
 echo "test_pathhash_reader: PASS"
