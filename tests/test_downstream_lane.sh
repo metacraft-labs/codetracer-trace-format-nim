@@ -53,7 +53,7 @@ RESOLVER="$ROOT/ci/downstream/codetracer-revision.sh"
 DRIVER="$ROOT/ci/downstream/run-consumers.sh"
 # The number of assertions this suite makes when every section runs. A
 # section that is deleted or short-circuited changes it, and the suite fails.
-EXPECTED_ASSERTIONS=52
+EXPECTED_ASSERTIONS=53
 
 pass=0 failn=0
 ok() {
@@ -196,6 +196,18 @@ if grep -qF 'is at ${head}, not the commit under test ${SELF_SHA}' "$WF"; then
 	ok "the job re-checks that the sibling is still the commit under test"
 else
 	fail "the job re-checks the sibling after provisioning"
+fi
+# The native recorder's two compat rows run `repro exec` in
+# codetracer-trace-format and fail without a `repro` on PATH; the nix flavour
+# of setup-dev-env installs none (PR #24's run 48636018599 failed both rows
+# with "found none"). The workflow installs one before that consumer runs.
+repro_line="$(grep -n 'uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@' "$WF" | head -n 1 | cut -d: -f1)"
+native_line="$(grep -nF 'run: bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-native-recorder' "$WF" | head -n 1 | cut -d: -f1)"
+if [ -n "$repro_line" ] && [ -n "$native_line" ] && [ "$repro_line" -lt "$native_line" ]; then
+	ok "repro is installed before the native recorder's repro-exec rows run"
+else
+	fail "repro is installed (setup-reprobuild) before the codetracer-native-recorder step" \
+		"setup-reprobuild at line '${repro_line}', native recorder step at line '${native_line}'"
 fi
 # Every sibling the driver needs is planned in the workflow, so CI clones it.
 missing_plan=""
