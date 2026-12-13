@@ -483,6 +483,10 @@ task test, "Run all tests":
   # is registered, as the native API interns it, not when a record first
   # refers to it. Same FFI-`include` compile requirements as the tests above.
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_register_path_and_varname.nim"
+  # The 0 that `register_path_with_line_lengths` / `_line_count` return is a
+  # status; `trace_writer_current_path_id` answers the path's id, 0 for the
+  # first path. Same FFI-`include` compile requirements as the tests above.
+  exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_register_path_with_line_path_ids.nim"
   # Values staged when a recording ends go to the last STEP's value record,
   # not to a thread-switch record after it, even across a value-chunk boundary.
   # Same FFI-`include` compile requirements as the tests above.

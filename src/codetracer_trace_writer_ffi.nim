@@ -2612,6 +2612,8 @@ proc trace_writer_register_path_with_line_lengths(
 
   ##
   ## Returns 0 on success, non-zero on failure (with ``last_error`` set).
+  ## The 0 is a status, not the path's id, although the first path's id is 0
+  ## as well: ``trace_writer_current_path_id`` answers the id.
   if handle.isNil:
     setError("trace_writer_register_path_with_line_lengths: NULL handle")
     return 1.cint
@@ -2687,6 +2689,8 @@ proc trace_writer_register_path_with_line_count(
   ## 0 would share its base with the next file.
   ##
   ## Returns 0 on success, non-zero on failure (with ``last_error`` set).
+  ## The 0 is a status, not the path's id, although the first path's id is 0
+  ## as well: ``trace_writer_current_path_id`` answers the id.
   if handle.isNil:
     setError("trace_writer_register_path_with_line_count: NULL handle")
     return 1.cint

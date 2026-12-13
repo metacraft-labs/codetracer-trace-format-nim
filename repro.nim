@@ -439,6 +439,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_ffi_line_count_table.nim", binary: "build/test-bin/test_ffi_line_count_table", mm: "arc"),
   TestSpec(source: "tests/test_ffi_column_table_decided_at_first_mention.nim", binary: "build/test-bin/test_ffi_column_table_decided_at_first_mention", mm: "arc"),
   TestSpec(source: "tests/test_ffi_register_path_and_varname.nim", binary: "build/test-bin/test_ffi_register_path_and_varname", mm: "arc"),
+  TestSpec(source: "tests/test_ffi_register_path_with_line_path_ids.nim", binary: "build/test-bin/test_ffi_register_path_with_line_path_ids", mm: "arc"),
   TestSpec(source: "tests/test_ffi_trailing_values_attach_to_the_last_step.nim", binary: "build/test-bin/test_ffi_trailing_values_attach_to_the_last_step", mm: "arc"),
   TestSpec(source: "tests/test_ffi_exceptions_reach_the_container.nim", binary: "build/test-bin/test_ffi_exceptions_reach_the_container", mm: "arc"),
   TestSpec(source: "tests/test_ffi_source_reload_order.nim", binary: "build/test-bin/test_ffi_source_reload_order", mm: "arc"),

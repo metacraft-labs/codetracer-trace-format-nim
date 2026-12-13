@@ -310,6 +310,8 @@ int trace_writer_enable_line_count_table(trace_writer_t handle);
  * share its base with the next file.
  *
  * Returns 0 on success, non-zero on failure (see trace_writer_last_error).
+ * The 0 is a status, not the path's id, although the first path's id is 0
+ * as well: trace_writer_current_path_id(handle, path) answers the id.
  */
 int trace_writer_register_path_with_line_count(trace_writer_t handle,
                                                 const char* path,
