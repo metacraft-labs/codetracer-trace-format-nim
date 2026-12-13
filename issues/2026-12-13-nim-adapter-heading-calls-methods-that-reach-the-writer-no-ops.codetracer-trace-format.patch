@@ -1,0 +1,43 @@
+From 66e95ec1799b0b966c3d301de15881edbeca81e4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 16:24:24 +0000
+Subject: [PATCH] docs(codetracer_trace_writer_nim): say what the methods under
+ the no-ops heading do
+
+The heading "Methods that are no-ops in the Nim backend" sat over nine
+methods, and eight of them reach the Nim writer. ensure_path_id,
+ensure_raw_type_id, ensure_variable_id, register_path,
+register_function, register_type and register_raw_type intern through
+it, and arg stages a call argument on it. Only to_raw_type touches no
+writer state: it builds a TypeRecord. The operations the C API does not
+carry have their own section below, and each of them goes through
+discard_unsupported.
+
+The heading now reads "Interning and call arguments", with a line that
+names to_raw_type as the one method that does not reach the writer.
+Comment-only.
+---
+ codetracer_trace_writer_nim/src/lib.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/codetracer_trace_writer_nim/src/lib.rs b/codetracer_trace_writer_nim/src/lib.rs
+index 9599e71..e4b0537 100644
+--- a/codetracer_trace_writer_nim/src/lib.rs
++++ b/codetracer_trace_writer_nim/src/lib.rs
+@@ -2798,7 +2798,10 @@ impl NimTraceWriter {
+         Ok(rc as u64)
+     }
+ 
+-    // --- Methods that are no-ops in the Nim backend ---
++    // --- Interning and call arguments ---
++    //
++    // Each of these reaches the Nim writer, except `to_raw_type`, which only
++    // builds a `TypeRecord`.
+ 
+     /// Intern `path` and return the id the Nim writer gave it.
+     ///
+
+base-commit: 5a8efc81875cf101ac8abb5c9eb50060e4ba81c0
+-- 
+2.43.0
+
