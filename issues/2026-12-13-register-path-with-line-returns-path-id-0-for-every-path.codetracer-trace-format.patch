@@ -1,0 +1,344 @@
+From 3b34613d92c84561835c99e3a52649cf263c0b3c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 10:42:06 +0000
+Subject: [PATCH] fix(codetracer_trace_writer_nim): return the writer's path id
+ from register_path_with_line_*
+
+NimTraceWriter::register_path_with_line_lengths and
+register_path_with_line_count returned Ok(PathId(0)) after every
+successful registration, whatever path they registered. The C entry
+points behind them report success as 0 and return no id, and the
+adapter filled the gap with a placeholder. The Nim writer interns
+correctly, so the returned id disagreed with the container for every
+path except the first one of a fresh trace, and for that one too when a
+step had interned another path before it, or when the path had been
+given a new version. A recorder that keyed a source view, a Step event
+or its own path table on the returned id put every file after the first
+on file 0.
+
+Both methods now return current_path_id(path), the id the writer
+resolves the path to (trace_writer_current_path_id): the id the
+registration interned or, for a path already interned, the id it has
+now, which after register_path_version is the newest version's. The doc
+comment of register_path_with_line_count, which had drifted onto
+register_path_version, is back on it.
+
+tests/register_path_with_line_returns_the_writers_path_id.rs registers
+paths through both methods in each paths.dat layout (bare, Layout A, the
+line-count table), steps in each and reads the trace back: a returned id
+must name its path in paths.dat, and a step at line L of that path must
+read back as (id, L). Two cases have a first registration whose id is
+not 0, so neither the placeholder nor a local counter of registrations
+passes them.
+---
+ codetracer_trace_writer_nim/src/lib.rs        |  35 +--
+ ...h_with_line_returns_the_writers_path_id.rs | 222 ++++++++++++++++++
+ 2 files changed, 242 insertions(+), 15 deletions(-)
+ create mode 100644 codetracer_trace_writer_nim/tests/register_path_with_line_returns_the_writers_path_id.rs
+
+diff --git a/codetracer_trace_writer_nim/src/lib.rs b/codetracer_trace_writer_nim/src/lib.rs
+index 9599e71..a7d9294 100644
+--- a/codetracer_trace_writer_nim/src/lib.rs
++++ b/codetracer_trace_writer_nim/src/lib.rs
+@@ -2633,11 +2633,12 @@ impl NimTraceWriter {
+     /// legacy bare-path-bytes paths.dat record format is preserved
+     /// byte-for-byte.
+     ///
+-    /// Errors from the underlying Nim writer (e.g. writer not yet
+-    /// ready) are surfaced via the thread-local `trace_writer_last_error`
+-    /// channel and returned as `Err`.  The returned `PathId(0)` is a
+-    /// placeholder mirroring [`ensure_path_id`](Self::ensure_path_id) —
+-    /// the Nim library owns the real ID assignment.
++    /// Returns the id the Nim writer interned `path` at; for a path it had
++    /// already interned, the id `path` has now
++    /// ([`current_path_id`](Self::current_path_id)).  Errors from the
++    /// underlying Nim writer (e.g. writer not yet ready) are surfaced via
++    /// the thread-local `trace_writer_last_error` channel and returned as
++    /// `Err`.
+     pub fn register_path_with_line_lengths(&mut self, path: &Path, line_lengths: &[u32]) -> Result<PathId, Box<dyn Error>> {
+         let c_path = path_to_cstring(path);
+         // Cast `usize` to `i32` (the FFI signature).  Line counts >2B
+@@ -2659,7 +2660,9 @@ impl NimTraceWriter {
+         if rc != 0 {
+             return Err(last_error().into());
+         }
+-        Ok(PathId(0))
++        // The C call reports success as 0 and returns no id, so the id is
++        // asked for: the one a step on `path` is now attributed to.
++        self.current_path_id(path)
+     }
+ 
+     /// Keep a `linehits.tc` index from this call on. Call after
+@@ -2696,14 +2699,6 @@ impl NimTraceWriter {
+         Ok(())
+     }
+ 
+-    /// Register a source path together with the number of lines its file has.
+-    ///
+-    /// Only meaningful on a writer that called
+-    /// [`enable_line_count_table`](Self::enable_line_count_table). A
+-    /// `line_count` of 0 is refused rather than defaulted. The returned
+-    /// `PathId(0)` is a placeholder mirroring
+-    /// [`ensure_path_id`](Self::ensure_path_id) — the Nim library owns the
+-    /// real ID assignment.
+     /// Register a new version of `path` with its own line count
+     /// (`internal-files.md` §"`paths.dat` path versions") and return the
+     /// writer's id for it. Requires [`Self::enable_line_count_table`].
+@@ -2736,13 +2731,23 @@ impl NimTraceWriter {
+         Ok(ordinal)
+     }
+ 
++    /// Register a source path together with the number of lines its file has.
++    ///
++    /// Only meaningful on a writer that called
++    /// [`enable_line_count_table`](Self::enable_line_count_table). A
++    /// `line_count` of 0 is refused rather than defaulted. Returns the id the
++    /// Nim writer interned `path` at; for a path it had already interned, the
++    /// id `path` has now, which after
++    /// [`register_path_version`](Self::register_path_version) is the newest
++    /// version's ([`current_path_id`](Self::current_path_id)).
+     pub fn register_path_with_line_count(&mut self, path: &Path, line_count: u64) -> Result<PathId, Box<dyn Error>> {
+         let c_path = path_to_cstring(path);
+         let rc = unsafe { trace_writer_register_path_with_line_count(self.handle, c_path.as_ptr(), line_count) };
+         if rc != 0 {
+             return Err(last_error().into());
+         }
+-        Ok(PathId(0))
++        // As in `register_path_with_line_lengths`: the C call returns no id.
++        self.current_path_id(path)
+     }
+ 
+     /// Buffer an alternate source view (formatted/deminified variant
+diff --git a/codetracer_trace_writer_nim/tests/register_path_with_line_returns_the_writers_path_id.rs b/codetracer_trace_writer_nim/tests/register_path_with_line_returns_the_writers_path_id.rs
+new file mode 100644
+index 0000000..12ada53
+--- /dev/null
++++ b/codetracer_trace_writer_nim/tests/register_path_with_line_returns_the_writers_path_id.rs
+@@ -0,0 +1,222 @@
++//! `register_path_with_line_lengths` and `register_path_with_line_count`
++//! return the id the Nim writer interned the path at.
++//!
++//! Both methods used to return `PathId(0)` whatever path they registered: the
++//! C entry points behind them report success as `0` and carry no id, and the
++//! adapter filled the gap with a placeholder. The placeholder is right for
++//! the first path of a fresh trace and for no other, so a recorder that keys
++//! anything on the returned id (a source view, a `Step` event, its own path
++//! table) put every file after the first on file 0.
++//!
++//! Each case registers paths through the method under test, steps in each,
++//! closes the trace and reads it back. A returned id must name the path in
++//! `paths.dat`, and a step at line L of that path must read back as
++//! `(id, L)`. The first path is asserted like the others, although
++//! `PathId(0)` happens to be right for it in a fresh trace; the later paths
++//! are what tell a real id from the placeholder. Two cases have a first
++//! registration whose id is NOT 0 — a path interned by a step before it, and
++//! a path re-registered after a new version of it was minted — so neither the
++//! placeholder nor a local counter of registrations can pass them.
++//!
++//! No mocks: the trace is written by the real Nim writer through the C ABI
++//! and read back through its reader.
++
++use std::path::Path;
++use std::sync::{Mutex, MutexGuard, PoisonError};
++
++use codetracer_trace_types::{Line, PathId};
++use codetracer_trace_writer_nim::{NimTraceReaderHandle, NimTraceWriter, TraceEventsFileFormat};
++
++/// The Nim runtime keeps global state; serialize this binary's writers and
++/// readers as the crate's other Nim-backed suites do.
++static NIM_TEST_LOCK: Mutex<()> = Mutex::new(());
++
++/// Take the lock even when another test panicked while holding it, so that
++/// each test reports its own assertion rather than the poisoned lock.
++fn nim_lock() -> MutexGuard<'static, ()> {
++    NIM_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++const LINES_PER_FILE: u64 = 20;
++const LINE_LENGTHS: [u32; LINES_PER_FILE as usize] = [40; LINES_PER_FILE as usize];
++
++#[derive(Clone, Copy, Debug)]
++enum Layout {
++    /// The bare `paths.dat` record: `register_path_with_line_lengths` on a
++    /// line-only writer, which ignores the table.
++    Bare,
++    /// Layout A: `register_path_with_line_lengths` on a column-aware writer.
++    ColumnAware,
++    /// The line-count table: `register_path_with_line_count`.
++    LineCountTable,
++}
++
++struct Recording {
++    writer: NimTraceWriter,
++    dir: tempfile::TempDir,
++    program: String,
++    layout: Layout,
++}
++
++impl Recording {
++    fn new(program: &str, layout: Layout) -> Self {
++        let dir = tempfile::tempdir().expect("tempdir");
++        let mut writer = NimTraceWriter::new(program, &[], TraceEventsFileFormat::Ctfs);
++        writer.begin_writing_trace_events(&dir.path().join("trace.json")).expect("begin_events");
++        writer
++            .begin_writing_trace_metadata(&dir.path().join("trace_metadata.json"))
++            .expect("begin_metadata");
++        writer
++            .begin_writing_trace_paths(&dir.path().join("trace_paths.json"))
++            .expect("begin_paths");
++        match layout {
++            Layout::Bare => {}
++            Layout::ColumnAware => writer.enable_column_aware_steps(),
++            Layout::LineCountTable => writer.enable_line_count_table().expect("enable_line_count_table"),
++        }
++        Recording {
++            writer,
++            dir,
++            program: program.to_string(),
++            layout,
++        }
++    }
++
++    /// Register `path` through the method under test for this layout.
++    fn register(&mut self, path: &str) -> PathId {
++        let path = Path::new(path);
++        let id = match self.layout {
++            Layout::Bare | Layout::ColumnAware => self.writer.register_path_with_line_lengths(path, &LINE_LENGTHS),
++            Layout::LineCountTable => self.writer.register_path_with_line_count(path, LINES_PER_FILE),
++        };
++        id.unwrap_or_else(|e| panic!("{:?}: registering {} failed: {e}", self.layout, path.display()))
++    }
++
++    /// Close the trace and read every step back as `(path_id, line)`.
++    fn steps(mut self) -> (NimTraceReaderHandle, Vec<(u64, u64)>) {
++        self.writer.finish_writing_trace_events().expect("finish_events");
++        self.writer.finish_writing_trace_metadata().expect("finish_metadata");
++        self.writer.finish_writing_trace_paths().expect("finish_paths");
++        self.writer.close().expect("close");
++        let ct_path = self.dir.path().join(format!("{}.ct", self.program));
++        let reader = NimTraceReaderHandle::open(ct_path.to_str().unwrap()).expect("reader open");
++        let count = reader.step_count();
++        let n = usize::try_from(count).unwrap();
++        let (mut path_ids, mut lines, mut columns) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
++        let read = reader
++            .step_locations_with_columns(0, count, &mut path_ids, &mut lines, &mut columns)
++            .expect("step_locations_with_columns");
++        assert_eq!(read, count, "every step must resolve to a location");
++        (reader, path_ids.into_iter().zip(lines).collect())
++    }
++}
++
++/// `id` names `path` in `paths.dat`, and a step at `line` of `path` reads
++/// back as `(id, line)`.
++fn assert_maps(layout: Layout, reader: &NimTraceReaderHandle, steps: &[(u64, u64)], path: &str, id: PathId, line: u64) {
++    let recorded = reader
++        .path(id.0 as u64)
++        .unwrap_or_else(|e| panic!("{layout:?}: no path at the returned id {id:?}: {e}"));
++    assert_eq!(
++        recorded, path,
++        "{layout:?}: the id returned for {path} is {id:?}, but paths.dat holds {recorded} there"
++    );
++    assert!(
++        steps.contains(&(id.0 as u64, line)),
++        "{layout:?}: a step at line {line} of {path} must read back as ({}, {line}); steps read back: {steps:?}",
++        id.0
++    );
++}
++
++const FIRST: &str = "/src/first.py";
++const SECOND: &str = "/src/second.py";
++const THIRD: &str = "/src/third.py";
++
++/// The first path of a fresh trace, and the paths after it.
++fn first_and_later_paths(layout: Layout) {
++    let mut rec = Recording::new(&format!("register_path_ids_{layout:?}"), layout);
++    let first = rec.register(FIRST);
++    let second = rec.register(SECOND);
++    let third = rec.register(THIRD);
++    assert_eq!(
++        (first, second, third),
++        (PathId(0), PathId(1), PathId(2)),
++        "{layout:?}: paths registered into a fresh trace are interned in registration order"
++    );
++    assert_eq!(rec.register(FIRST), first, "{layout:?}: registering a path again returns its existing id");
++
++    // Steps in the reverse of registration order, so that ids derived from
++    // first use would differ from the registered ones.
++    rec.writer.start(Path::new(THIRD), Line(5));
++    rec.writer.register_step(Path::new(SECOND), Line(3));
++    rec.writer.register_step(Path::new(FIRST), Line(7));
++    let (reader, steps) = rec.steps();
++    assert_eq!(reader.path_count(), 3, "{layout:?}: three paths were registered");
++    assert_maps(layout, &reader, &steps, FIRST, first, 7);
++    assert_maps(layout, &reader, &steps, SECOND, second, 3);
++    assert_maps(layout, &reader, &steps, THIRD, third, 5);
++}
++
++#[test]
++fn register_path_with_line_lengths_returns_the_writers_id_on_a_line_only_writer() {
++    let _guard = nim_lock();
++    first_and_later_paths(Layout::Bare);
++}
++
++#[test]
++fn register_path_with_line_lengths_returns_the_writers_id_on_a_column_aware_writer() {
++    let _guard = nim_lock();
++    first_and_later_paths(Layout::ColumnAware);
++}
++
++#[test]
++fn register_path_with_line_count_returns_the_writers_id() {
++    let _guard = nim_lock();
++    first_and_later_paths(Layout::LineCountTable);
++}
++
++/// The first registration is not the first path: a step interned another
++/// path at id 0 before it.
++#[test]
++fn the_first_registration_after_a_stepped_path_is_not_path_0() {
++    let _guard = nim_lock();
++    for layout in [Layout::Bare, Layout::ColumnAware] {
++        let mut rec = Recording::new(&format!("register_after_step_{layout:?}"), layout);
++        rec.writer.start(Path::new(FIRST), Line(2));
++        let second = rec.register(SECOND);
++        assert_eq!(
++            second,
++            PathId(1),
++            "{layout:?}: the step at {FIRST} interned it at id 0, so {SECOND} is id 1"
++        );
++        rec.writer.register_step(Path::new(SECOND), Line(4));
++        let (reader, steps) = rec.steps();
++        assert_maps(layout, &reader, &steps, FIRST, PathId(0), 2);
++        assert_maps(layout, &reader, &steps, SECOND, second, 4);
++    }
++}
++
++/// Re-registering a path after a new version of it was minted returns the
++/// version a step on it is attributed to, which is not the id the first
++/// registration returned.
++#[test]
++fn register_path_with_line_count_after_a_new_version_returns_the_current_version() {
++    let _guard = nim_lock();
++    let layout = Layout::LineCountTable;
++    let mut rec = Recording::new("register_after_version", layout);
++    let v1 = rec.register(FIRST);
++    assert_eq!(v1, PathId(0), "the first path of a fresh trace is id 0");
++    let v2 = rec
++        .writer
++        .register_path_version(Path::new(FIRST), LINES_PER_FILE)
++        .expect("register_path_version");
++    assert_eq!(v2, PathId(1), "a new version is appended after the first");
++    let again = rec.register(FIRST);
++    assert_eq!(
++        again, v2,
++        "registering {FIRST} after its reload returns the current version, the id a step on it gets"
++    );
++    rec.writer.start(Path::new(FIRST), Line(6));
++    let (reader, steps) = rec.steps();
++    assert_maps(layout, &reader, &steps, FIRST, again, 6);
++}
+
+base-commit: 5a8efc81875cf101ac8abb5c9eb50060e4ba81c0
+-- 
+2.43.0
+

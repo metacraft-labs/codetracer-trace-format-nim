@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | open |
+| Status | open; the fix and its regression test are the patch beside this file, for codetracer-trace-format |
 | Recorded | 2026-12-13 |
 | Observed in | codetracer-trace-format @ 5a8efc8 (`agents`), crate `codetracer_trace_writer_nim`, building this repository @ 6a9c1dc (`agents`) |
 | Area | `trace_writer_register_path_with_line_lengths` and `trace_writer_register_path_with_line_count` (`src/codetracer_trace_writer_ffi.nim`, `include/codetracer_trace_writer.h`), and the Rust adapter over them |
@@ -82,7 +82,39 @@ registering /src/first.py after its reload returns the current version, the id a
  right: PathId(1)
 ```
 
+## Fix
+
+`2026-12-13-register-path-with-line-returns-path-id-0-for-every-path.codetracer-trace-format.patch`,
+beside this file: one commit on codetracer-trace-format 5a8efc8 (`agents`),
+made with `git format-patch --base` and applied there with `git am`. After a
+successful C call, both methods return `self.current_path_id(path)`, the id
+the writer now resolves the path to. For a path the call interned, that is
+its new id. For a path already interned, it is the id the path has now, the
+newest version after `register_path_version`, which is also what the Nim
+`registerPath` returns for that path. The patch also moves the doc comment of
+`register_path_with_line_count`, which had drifted onto
+`register_path_version`, back onto it. The patch changes no C ABI and needs
+no change in this repository.
+
+## Evidence
+
+All runs build this repository at 6a9c1dc through the adapter's `build.rs`
+(Nim 2.2.12, stew, results and unittest2 at their `flake.lock` revisions).
+
+| Run | codetracer-trace-format tree | Result |
+|---|---|---|
+| regression test, red at the base | 5a8efc8 plus the test only | 5 of 5 fail (above), exit 101 |
+| regression test, green with the fix | the patch's commit | 5 of 5 pass, exit 0 |
+| falsifying mutation, run once: both methods mint ids from a local first-seen counter instead of asking the writer | the patch's commit plus the mutation | 2 of 5 fail, exit 101 |
+| the whole crate, `cargo test --locked -p codetracer_trace_writer_nim` | the patch's commit | 46 tests in 12 test targets pass (doc-tests: none), exit 0 |
+| `cargo clippy --locked -p codetracer_trace_writer_nim --tests -- -D warnings`, `cargo fmt --check` | the patch's commit | clean |
+
+The mutation is the bug class that a local mirror of the writer's interning
+counter has. It passes the three registration-order cases, which is why the
+test has two cases whose first registration is not id 0. Both fail under it
+with `PathId(0)` where the writer's id is 1.
+
 ## Closing
 
-The fix belongs in codetracer-trace-format, so it is proposed as a patch
-beside this file. Delete both once that patch has landed there.
+Delete this file and the patch once the patch has landed in
+codetracer-trace-format.
