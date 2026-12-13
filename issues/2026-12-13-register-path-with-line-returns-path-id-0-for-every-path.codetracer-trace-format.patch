@@ -1,4 +1,4 @@
-From 3b34613d92c84561835c99e3a52649cf263c0b3c Mon Sep 17 00:00:00 2001
+From 071d42069f3024e4c1184180095974eda32cd282 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 13 Dec 2026 10:42:06 +0000
 Subject: [PATCH] fix(codetracer_trace_writer_nim): return the writer's path id
@@ -21,7 +21,9 @@ resolves the path to (trace_writer_current_path_id): the id the
 registration interned or, for a path already interned, the id it has
 now, which after register_path_version is the newest version's. The doc
 comment of register_path_with_line_count, which had drifted onto
-register_path_version, is back on it.
+register_path_version, is back on it. The doc of path_table no longer
+says that ensure_path_id returns a placeholder PathId(0): it names the
+id each method that returns a PathId gives back.
 
 tests/register_path_with_line_returns_the_writers_path_id.rs registers
 paths through both methods in each paths.dat layout (bare, Layout A, the
@@ -31,16 +33,43 @@ read back as (id, L). Two cases have a first registration whose id is
 not 0, so neither the placeholder nor a local counter of registrations
 passes them.
 ---
- codetracer_trace_writer_nim/src/lib.rs        |  35 +--
+ codetracer_trace_writer_nim/src/lib.rs        |  55 +++--
  ...h_with_line_returns_the_writers_path_id.rs | 222 ++++++++++++++++++
- 2 files changed, 242 insertions(+), 15 deletions(-)
+ 2 files changed, 254 insertions(+), 23 deletions(-)
  create mode 100644 codetracer_trace_writer_nim/tests/register_path_with_line_returns_the_writers_path_id.rs
 
 diff --git a/codetracer_trace_writer_nim/src/lib.rs b/codetracer_trace_writer_nim/src/lib.rs
-index 9599e71..a7d9294 100644
+index 9599e71..0e0ac25 100644
 --- a/codetracer_trace_writer_nim/src/lib.rs
 +++ b/codetracer_trace_writer_nim/src/lib.rs
-@@ -2633,11 +2633,12 @@ impl NimTraceWriter {
+@@ -1590,14 +1590,18 @@ pub struct NimTraceWriter {
+     streaming_encoder: StreamingValueEncoder,
+     /// PathId -> path string reverse map.
+     ///
+-    /// The Nim FFI tracks paths internally (every `register_path` /
+-    /// `register_step` call interns the path string), and our `ensure_path_id`
+-    /// returns a placeholder `PathId(0)` because the Nim side owns the real ID
+-    /// assignment.  However, recorders that route events through `add_event`
+-    /// pass `Step(StepRecord{path_id, line})` where `path_id` is a real index
+-    /// into the recorder's own paths table.  To dispatch those events cleanly
+-    /// we mirror the recorder's path table here, populated by the
+-    /// `Path(PathBuf)` events the same recorder emits before any `Step`.
++    /// The Nim FFI interns paths itself (every `register_path` /
++    /// `register_step` call interns the path string), and the methods that
++    /// return a `PathId` return the id the Nim writer holds for the path:
++    /// `ensure_path_id` the one `trace_writer_register_path` interned,
++    /// `register_path_version` the new version's, and the
++    /// `register_path_with_line_*` methods the one `current_path_id` answers.
++    /// Recorders that route events through `add_event`, however, pass
++    /// `Step(StepRecord{path_id, line})` where `path_id` is an index into the
++    /// recorder's own paths table, while the Nim entry points take the path
++    /// itself.  To dispatch those events we mirror the recorder's path table
++    /// here, populated by the `Path(PathBuf)` events the same recorder emits
++    /// before any `Step`.
+     path_table: Vec<std::path::PathBuf>,
+     /// Variable index -> name reverse map.  Same rationale as `path_table` —
+     /// `add_event(Value(FullValueRecord{variable_id, ...}))` needs a name
+@@ -2633,11 +2637,12 @@ impl NimTraceWriter {
      /// legacy bare-path-bytes paths.dat record format is preserved
      /// byte-for-byte.
      ///
@@ -58,7 +87,7 @@ index 9599e71..a7d9294 100644
      pub fn register_path_with_line_lengths(&mut self, path: &Path, line_lengths: &[u32]) -> Result<PathId, Box<dyn Error>> {
          let c_path = path_to_cstring(path);
          // Cast `usize` to `i32` (the FFI signature).  Line counts >2B
-@@ -2659,7 +2660,9 @@ impl NimTraceWriter {
+@@ -2659,7 +2664,9 @@ impl NimTraceWriter {
          if rc != 0 {
              return Err(last_error().into());
          }
@@ -69,7 +98,7 @@ index 9599e71..a7d9294 100644
      }
  
      /// Keep a `linehits.tc` index from this call on. Call after
-@@ -2696,14 +2699,6 @@ impl NimTraceWriter {
+@@ -2696,14 +2703,6 @@ impl NimTraceWriter {
          Ok(())
      }
  
@@ -84,7 +113,7 @@ index 9599e71..a7d9294 100644
      /// Register a new version of `path` with its own line count
      /// (`internal-files.md` §"`paths.dat` path versions") and return the
      /// writer's id for it. Requires [`Self::enable_line_count_table`].
-@@ -2736,13 +2731,23 @@ impl NimTraceWriter {
+@@ -2736,13 +2735,23 @@ impl NimTraceWriter {
          Ok(ordinal)
      }
  

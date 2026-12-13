@@ -53,8 +53,9 @@ methods were not moved with it. The C ABI already has the call that answers
 the id, `trace_writer_current_path_id`, and the adapter already declares and
 wraps it (`NimTraceWriter::current_path_id`).
 
-This repository's side is correct. At 6a9c1dc, through both entry points and
-in all three `paths.dat` layouts, three registrations intern ids 0, 1 and 2 in
+The defect is in the Rust adapter. This repository's Nim writer has no
+`PathId(0)` defect at 6a9c1dc: through both entry points and in all three
+`paths.dat` layouts, three registrations intern ids 0, 1 and 2 in
 registration order. `trace_writer_current_path_id` answers each of them,
 `paths.dat` holds the paths in that order, and a step at line L of each path
 reads back at (id, L), the first path included.
@@ -93,8 +94,15 @@ its new id. For a path already interned, it is the id the path has now, the
 newest version after `register_path_version`, which is also what the Nim
 `registerPath` returns for that path. The patch also moves the doc comment of
 `register_path_with_line_count`, which had drifted onto
-`register_path_version`, back onto it. The patch changes no C ABI and needs
-no change in this repository.
+`register_path_version`, back onto it. It corrects the doc of the adapter's
+`path_table` as well, which still said that `ensure_path_id` returns a
+placeholder `PathId(0)`; the doc now names the id each method that returns a
+`PathId` gives back. The patch changes no C ABI and needs no change in this
+repository.
+
+Entry points that return the id from the registration itself, so that no
+caller needs the second call, are proposed separately in
+`2026-12-13-register-path-with-line-entry-points-could-return-the-path-id.md`.
 
 ## Evidence
 
@@ -114,7 +122,13 @@ counter has. It passes the three registration-order cases, which is why the
 test has two cases whose first registration is not id 0. Both fail under it
 with `PathId(0)` where the writer's id is 1.
 
+The `path_table` doc correction was added to the patch's commit after these
+runs, and it changes doc comments only. The whole crate, the regression test
+included, clippy and fmt were run again on the amended commit, with the same
+results. The mutation was run once, before the amendment, on the same code.
+
 ## Closing
 
 Delete this file and the patch once the patch has landed in
-codetracer-trace-format.
+codetracer-trace-format. The proposal named under "Fix" is a separate issue
+and stays open.
