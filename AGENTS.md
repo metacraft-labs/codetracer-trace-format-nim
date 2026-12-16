@@ -85,7 +85,7 @@ shell if you want a shared cache instead.
 drive Nix itself, so the `repro test` graph does not hold them;
 `ci-reprobuild.yml` runs them on linux-x64 in their own step. Every other test-shaped recipe that no workflow
 calls by name (`test-nim`, `test-managed-sender-ci-routes`, `check-ci-refs`,
-`test-downstream`, `test-checkout-template-auth`)
+`test-downstream`, `test-checkout-template-auth`, `test-ffi`)
 or that is manual (`bench`) carries a `# ci-test-audit: <reason>` line above
 it in the `Justfile`, saying what covers it. Give a new test recipe either a
 workflow step or such a line.

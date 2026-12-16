@@ -53,7 +53,7 @@ RESOLVER="$ROOT/ci/downstream/codetracer-revision.sh"
 DRIVER="$ROOT/ci/downstream/run-consumers.sh"
 # The number of assertions this suite makes when every section runs. A
 # section that is deleted or short-circuited changes it, and the suite fails.
-EXPECTED_ASSERTIONS=53
+EXPECTED_ASSERTIONS=54
 
 pass=0 failn=0
 ok() {
@@ -89,6 +89,10 @@ driver_needs() {
 }
 concurrency_of() {
 	awk '/^concurrency:/ { c = 1; print; next } c && /^[^ ]/ { c = 0 } c { print }' "$1"
+}
+# The workflow-level `env:` block's entries, as text (comments dropped).
+workflow_env() {
+	awk '/^env:/ { e = 1; next } e && /^[^ #]/ { e = 0 } e && !/^ *#/ { print }' "$WF"
 }
 
 echo "== the downstream workflow exists"
@@ -208,6 +212,20 @@ if [ -n "$repro_line" ] && [ -n "$native_line" ] && [ "$repro_line" -lt "$native
 else
 	fail "repro is installed (setup-reprobuild) before the codetracer-native-recorder step" \
 		"setup-reprobuild at line '${repro_line}', native recorder step at line '${native_line}'"
+fi
+# The native recorder builds codetracer-native-backend, whose private git
+# dependency (lldb-sys) Cargo must fetch with the job's Git credential. That
+# credential is git configuration, which only the git CLI honours: Cargo's
+# libgit2 fetcher ignores it and, on a runner with no cached ~/.cargo, fails
+# with "failed to acquire username/password from local configuration" (PR
+# #26's downstream run). So the whole workflow sets
+# CARGO_NET_GIT_FETCH_WITH_CLI, and no job or step sets it to anything else.
+if grep -qE '^  CARGO_NET_GIT_FETCH_WITH_CLI: *"true" *$' <<<"$(workflow_env)" &&
+	! grep -nE '^ *CARGO_NET_GIT_FETCH_WITH_CLI *[:=]' "$WF" | grep -vE ':[[:space:]]*CARGO_NET_GIT_FETCH_WITH_CLI: *"true" *$' >"$tmp/cargo_cli"; then
+	ok "the workflow-level env sets CARGO_NET_GIT_FETCH_WITH_CLI: \"true\", so Cargo fetches private git dependencies with the job's credential"
+else
+	fail "the workflow-level env sets CARGO_NET_GIT_FETCH_WITH_CLI: \"true\" and nothing overrides it (Cargo's libgit2 fetcher ignores the job's Git credential)" \
+		"workflow env: $(workflow_env | tr '\n' ' ')" "$(cat "$tmp/cargo_cli" 2>/dev/null)"
 fi
 # Every sibling the driver needs is planned in the workflow, so CI clones it.
 missing_plan=""

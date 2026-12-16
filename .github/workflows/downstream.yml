@@ -79,6 +79,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Cargo fetches git dependencies through the git CLI, the only transport the
+# job's Git credential reaches. The setup actions (git-auth among them) deliver
+# that credential as git configuration -- a credential helper carried in
+# GIT_CONFIG_* variables -- which plain git honours and Cargo's built-in
+# libgit2 fetcher ignores. On a runner with no cached ~/.cargo, a consumer
+# that builds a private git dependency (codetracer-native-backend's lldb-sys,
+# which the native recorder builds) then fails with "failed to acquire
+# username/password from local configuration".
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
 jobs:
   resolve:
     name: Resolve the codetracer revision
