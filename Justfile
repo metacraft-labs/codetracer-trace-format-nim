@@ -115,6 +115,7 @@ test-repro-tool-path-transport:
 
 # The C-FFI smoke tests run directly with nimble: build the static library,
 # compile `tests/test_ffi.c` against it and run it, then `testFfiThreads`.
+# ci-test-audit: covered-by test (repro test runs the chokepoint check, tests/test_ffi.c and both thread hosts on POSIX; test-ffi-controls runs testFfiThreads with its must-fail controls)
 test-ffi:
     nimble testFfi
     nimble testFfiThreads
