@@ -495,6 +495,10 @@ task test, "Run all tests":
   # A call registered through the C ABI begins at the next step, never at the
   # step pending when it arrived.
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_call_entry_is_the_next_step.nim"
+  # A leaf call that emits no step must not leave the argument values staged
+  # before `register_call` pending for the caller's next step. They stay on
+  # the call record. Same FFI-`include` compile requirements as the tests above.
+  exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_bodyless_call_args.nim"
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_refused_column_stays_with_its_step.nim"
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_block_size_is_one_of_three.nim"
   # Every open entry point -- by path, from bytes, `refresh`, the C ABI and
