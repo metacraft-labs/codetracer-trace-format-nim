@@ -178,6 +178,15 @@ type
     kind: TypeKind
     langType: string
 
+  CallArgStaging = object
+    ## `pendingValues.len` before this call's argument values, and the
+    ## writer's `stepCount` once the caller step has been flushed. A return
+    ## that finds `stepCount` unchanged drops every value staged from those
+    ## arguments through the return: the callee emitted no step, so they
+    ## must not attach to the caller's next step.
+    valueBase: int
+    entryStep: uint64
+
   TraceWriterState = object
     failure: string
       ## The first failure of an entry point that has no way to return one —
@@ -242,6 +251,12 @@ type
     # carried on the call record (used by the frontend to render the
     # call's argument names + values in the calltrace pane).
     pendingCallArgs: seq[CallArg]
+
+    # One frame per call opened through `register_call`, innermost last.
+    # `register_return` and its variants pop the frame and, when the call
+    # emitted no step, truncate `pendingValues` to `valueBase`. `start`'s
+    # `<toplevel>` call is not pushed: it stages no argument values.
+    callArgStaging: seq[CallArgStaging]
 
     ctFilePath: string  # path to the .ct output file (set in begin_events)
 
@@ -966,6 +981,16 @@ proc flushPendingStep(handle: TraceWriterHandle): cint =
   ##    them). ``flushTrailingValues`` is the terminus for a recording
   ##    that ends before another step arrives.
   ##
+  ##    Exception: argument values staged for a call that returns without
+  ##    emitting a step. They were waiting for the callee's first step,
+  ##    and there is none, so leaving them here would attach them to the
+  ##    caller's next step — one frame too shallow. ``register_return``
+  ##    and its ``_int`` / ``_raw`` / ``_cbor`` / ``_exception`` variants
+  ##    discard the values staged since that ``register_call`` (see
+  ##    ``flushForReturn``). The arguments remain on the call record.
+  ##    This proc still leaves them staged; only that return path drops
+  ##    them. Every other gap keeps the rule above.
+  ##
   ## Returns 0 on success, 1 on error.
   if handle.hasPendingStep:
     let res = handle.msWriter.registerStepWithColumn(
@@ -995,6 +1020,14 @@ proc flushPendingStep(handle: TraceWriterHandle): cint =
   # flushed the step), and a call's arguments, which ``NimTraceWriter::arg``
   # stages as step variables before ``register_call``.
   #
+  # The argument shape has one exception, applied by ``flushForReturn`` and
+  # not by this proc. A callee that emits no step before ``register_return``
+  # (or ``_int`` / ``_raw`` / ``_cbor`` / ``_exception``) never opens the
+  # step those values were staged for. Dropping them there keeps them off
+  # the caller's next step; the call record still holds the arguments.
+  # A binding staged after a return, and every other gap, still attaches
+  # to the next step.
+  #
   # Previously the column-aware model diverged here and synthesized a step to
   # carry them: a real line step at the callee's declaration site when the
   # call site could name one, and otherwise a zero-delta ``registerColumnStep``.
@@ -1018,6 +1051,33 @@ proc flushPendingStep(handle: TraceWriterHandle): cint =
   # ``flushTrailingValues`` is the terminus for a recording that ends with
   # values still staged.
   0.cint
+
+proc flushForReturn(handle: TraceWriterHandle) =
+  ## What every ``register_return`` variant runs instead of a bare
+  ## ``flushPendingStep``.
+  ##
+  ## The flush is unchanged: a pending body step is written with the values
+  ## staged for it, and a gap is left staged so it can attach to the next
+  ## step. Then, if the call this return closes emitted no step — ``stepCount``
+  ## is still the value captured at ``register_call`` — the values staged
+  ## since that call are dropped. Those are the argument values
+  ## ``NimTraceWriter::arg`` placed in ``pendingValues`` for the callee's
+  ## first step, plus anything staged after the call while it stayed
+  ## stepless. They would otherwise attach to the caller's next step. The
+  ## call record already carries the arguments. Values staged before this
+  ## call's arguments are kept and still follow the gap rule.
+  let wrote = flushPendingStep(handle) == 0
+  if handle.callArgStaging.len == 0:
+    return
+  let last = handle.callArgStaging.len - 1
+  let frame = handle.callArgStaging[last]
+  # Pop even when the flush failed: this return closes the call, and the
+  # writer's own stack pops in `registerReturn`. A failed flush did not
+  # write the pending step, so its values stay for a later flush.
+  handle.callArgStaging.setLen(last)
+  if wrote and handle.msWriter.stepCount == frame.entryStep and
+      handle.pendingValues.len > frame.valueBase:
+    handle.pendingValues.setLen(frame.valueBase)
 
 # ---------------------------------------------------------------------------
 # Tracing primitives
@@ -1415,7 +1475,9 @@ proc trace_writer_register_call(
   ## get here ``pendingValues`` may hold the callee's arguments, with the
   ## caller's own step already flushed by the preceding ``register_return``.
   ## Those values stay staged and attach to the callee's first body step,
-  ## where the arguments are in scope — see ``flushPendingStep``.
+  ## where the arguments are in scope — see ``flushPendingStep``. A return
+  ## that emits no step in between drops them instead (``flushForReturn``);
+  ## they remain on this call's args, and do not attach to the caller.
   if handle.isNil:
     return
   # The pending step is written BEFORE the call opens, always: it is the
@@ -1426,8 +1488,21 @@ proc trace_writer_register_call(
   # the callee's first step. A refused flush is reported by
   # `flushPendingStep` itself and latched by the entry-point guard.
   discard flushPendingStep(handle)
-  failIfErr handle.msWriter.registerCall(uint64(function_id),
-      handle.pendingCallArgs)
+  # Arguments still in `pendingValues` are the tail `arg` appended after
+  # the caller step was flushed. Anything before that tail was staged for
+  # an earlier gap and must survive a bodyless return.
+  let argCount = handle.pendingCallArgs.len
+  let valueBase =
+    if handle.pendingValues.len >= argCount: handle.pendingValues.len - argCount
+    else: 0
+  let entryStep = handle.msWriter.stepCount
+  let callRes = handle.msWriter.registerCall(uint64(function_id),
+    handle.pendingCallArgs)
+  if callRes.isErr:
+    setError(callRes.error)
+  else:
+    handle.callArgStaging.add(CallArgStaging(
+      valueBase: valueBase, entryStep: entryStep))
   handle.pendingCallArgs.setLen(0)
   return
 
@@ -1451,7 +1526,7 @@ proc trace_writer_register_return(handle: TraceWriterHandle) {.exportc, cdecl, d
   ## Register a function return with no explicit return value.
   if handle.isNil:
     return
-  discard flushPendingStep(handle)
+  flushForReturn(handle)
   returnIfErr handle.msWriter.registerReturn()
   return
 
@@ -1498,7 +1573,7 @@ proc registerReturnIntById(handle: TraceWriterHandle, value: int64, typeId: csiz
   var sve = StreamingValueEncoder.init(IntValueCborCapacity)
   discard sve.writeInt(value, uint64(typeId))
   let retBytes = sve.takeBytes()
-  discard flushPendingStep(handle)
+  flushForReturn(handle)
   returnIfErr handle.msWriter.registerReturn(retBytes)
   return
 
@@ -1541,7 +1616,7 @@ proc trace_writer_register_return_raw(
   var sve = StreamingValueEncoder.init()
   discard sve.writeRaw(toNimStr(value_repr), uint64(typeId))
   let retBytes = sve.takeBytes()
-  discard flushPendingStep(handle)
+  flushForReturn(handle)
   returnIfErr handle.msWriter.registerReturn(retBytes)
   return
 
@@ -1886,7 +1961,7 @@ proc trace_writer_register_return_cbor(
   var data = newSeq[byte](int(cbor_len))
   if not cbor_data.isNil and cbor_len > 0.csize_t:
     copyMem(addr data[0], cbor_data, int(cbor_len))
-  discard flushPendingStep(handle)
+  flushForReturn(handle)
   returnIfErr handle.msWriter.registerReturn(data)
   return
 
@@ -2441,7 +2516,7 @@ proc trace_writer_register_return_exception(
     return
   var exc = newSeq[byte](int(exception_len))
   copyMem(addr exc[0], exception_cbor, int(exception_len))
-  discard flushPendingStep(handle)
+  flushForReturn(handle)
   returnIfErr handle.msWriter.registerReturn(exception = exc)
 
 proc trace_writer_register_thread_switch(
