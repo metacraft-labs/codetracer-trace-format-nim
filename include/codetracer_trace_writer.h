@@ -504,6 +504,15 @@ size_t trace_writer_ensure_function_id(trace_writer_t handle,
 size_t trace_writer_ensure_type_id(trace_writer_t handle,
     int kind, const char* lang_type);
 
+/* Stage one argument (name + CBOR-encoded value) for the NEXT
+ * trace_writer_register_call: that call record's args carry it, and the
+ * staging buffer is cleared by the call.  It does NOT register a step
+ * variable; to show the argument as a local of the callee, register it as a
+ * variable after trace_writer_register_call (and after the callee's entry
+ * step), so it does not attach to the caller's still-pending step. */
+void trace_writer_register_call_arg(trace_writer_t handle, const char* name,
+    const uint8_t* cbor_data, size_t cbor_len);
+
 void trace_writer_register_call(trace_writer_t handle, size_t function_id);
 
 /* Mark the actual current active call as entry. No ids are supplied.
