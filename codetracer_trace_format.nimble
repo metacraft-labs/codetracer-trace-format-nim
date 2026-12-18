@@ -427,6 +427,12 @@ task test, "Run all tests":
   # 32 GB and ~20 minutes on an 11 MB trace. Builds ct-print through
   # `tests/ct_print_binary.nim`, hence `-p:tests`.
   exec "nim c -r -d:release -p:src -p:tests tests/test_ct_print_full_streams.nim"
+  # ct-print's JSON modes used to copy recorded bytes (value blobs, I/O
+  # payloads and metadata, exception messages) into strings byte for byte,
+  # so their output was not valid UTF-8. Every mode must now print
+  # well-formed UTF-8 and round-trip those bytes through a hex/base64 field.
+  # Builds ct-print through `tests/ct_print_binary.nim`, hence `-p:tests`.
+  exec "nim c -r -d:release -p:src -p:tests tests/test_ct_print_json_recorded_bytes.nim"
   # `NewTraceReader.callForStep` / `enclosingCallKey` answer exactly their
   # definition on every step of a deep and wide call tree (shared exit steps
   # at close, a drained entry past the last step, stepless callees), checked

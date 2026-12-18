@@ -45,9 +45,24 @@ import ./multi_stream_writer
 import ./cbor
 import ./unsigned_json
 import ./streamed_json
+import ./utf8_bytes
 import ../codetracer_trace_types
 
-export json, results, unsigned_json, streamed_json
+export json, results, unsigned_json, streamed_json, utf8_bytes
+
+# ---------------------------------------------------------------------------
+# Recorded bytes in JSON strings
+# ---------------------------------------------------------------------------
+
+proc bytesToUtf8*(data: seq[byte]): string =
+  result = newString(data.len)
+  for i in 0 ..< data.len:
+    result[i] = char(data[i])
+
+proc bytesToHexLower*(data: seq[byte]): string =
+  result = newStringOfCap(data.len * 2)
+  for b in data:
+    result.add(toHex(int(b), 2).toLowerAscii())
 
 # ---------------------------------------------------------------------------
 # Global line index resolution for v4 traces
@@ -72,7 +87,15 @@ proc addEventMetadata*(obj: JsonNode, metadata: seq[byte]) =
   ## marker payload the event is additionally tagged
   ## ``correlation_marker`` with its boundary, direction and key hoisted
   ## to the top level.
+  ##
+  ## A slot that is not well-formed UTF-8 is neither a marker (whose payload
+  ## is JSON text) nor printable as a JSON string, so it goes out as
+  ## ``metadata_hex``, its exact bytes in lowercase hex, instead of
+  ## ``metadata``.
   if metadata.len == 0:
+    return
+  if not isWellFormedUtf8(metadata):
+    obj["metadata_hex"] = newJString(bytesToHexLower(metadata))
     return
   var text = newString(metadata.len)
   for i, b in metadata:
@@ -191,16 +214,6 @@ proc isCorrelationMarker*(event: JsonNode): bool =
   ## Does this event (as produced by ``buildFullDocument``) carry a
   ## decoded correlation-marker payload?
   event.kind == JObject and event.hasKey("correlation_marker")
-
-proc bytesToUtf8*(data: seq[byte]): string =
-  result = newString(data.len)
-  for i in 0 ..< data.len:
-    result[i] = char(data[i])
-
-proc bytesToHexLower*(data: seq[byte]): string =
-  result = newStringOfCap(data.len * 2)
-  for b in data:
-    result.add(toHex(int(b), 2).toLowerAscii())
 
 # ---------------------------------------------------------------------------
 # ValueRecord -> JsonNode
@@ -398,7 +411,12 @@ proc nonStepRecordJson*(ev: StepEvent, stepIndex: uint64): JsonNode =
     result["kind"] = newJString("raise")
     result["step_index"] = unsignedJson(stepIndex)
     result["exception_type_id"] = unsignedJson(ev.exceptionTypeId)
-    result["exception_message"] = newJString(bytesToUtf8(ev.message))
+    # The message is recorded bytes. Text when it is well-formed UTF-8;
+    # otherwise its exact bytes as hex, so the document stays valid UTF-8.
+    if isWellFormedUtf8(ev.message):
+      result["exception_message"] = newJString(bytesToUtf8(ev.message))
+    else:
+      result["exception_message_hex"] = newJString(bytesToHexLower(ev.message))
   of sekCatch:
     result["kind"] = newJString("catch")
     result["step_index"] = unsignedJson(stepIndex)
@@ -425,14 +443,15 @@ proc ioEventJson(ev: IOEvent, idx: uint64): JsonNode =
   ioObj["io_kind"] = newJString(eventLogKindName(ev.kind))
   ioObj["io_index"] = unsignedJson(idx)
   ioObj["step_id"] = unsignedJson(ev.stepId)
-  # Surface both UTF-8 (best-effort) and base64 (exact bytes) so
-  # binary payloads are diff-friendly without losing fidelity.
+  # Surface both text and base64 (exact bytes) so binary payloads are
+  # diff-friendly without losing fidelity. `text` is only for printable,
+  # well-formed UTF-8: anything else would make the document invalid UTF-8.
   var allPrintable = true
   for b in ev.data:
     if b < 0x20 and b != 0x0A and b != 0x0D and b != 0x09:
       allPrintable = false
       break
-  if allPrintable:
+  if allPrintable and isWellFormedUtf8(ev.data):
     ioObj["text"] = newJString(bytesToUtf8(ev.data))
   ioObj["bytes_b64"] = newJString(base64.encode(ev.data))
   ioObj["bytes_len"] = newJInt(int64(ev.data.len))

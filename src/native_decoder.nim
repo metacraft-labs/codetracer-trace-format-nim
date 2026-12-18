@@ -81,6 +81,7 @@ import codetracer_ctfs/zstd_bindings
 import codetracer_trace_writer/meta_dat
 import codetracer_trace_writer/interning_table
 import codetracer_trace_writer/streamed_json
+import codetracer_trace_writer/utf8_bytes
 
 proc readContainerImage*(filePath: string): Result[seq[byte], string] =
   ## Probes and direct-member views inspect the same reconstructed image as
@@ -929,7 +930,14 @@ proc forEachNativeEvent*(doc: NativeDocument, emit: EventSink) =
     obj["tick"] = newJInt(int64(e.tick))
     obj["fd"] = newJInt(int64(e.fd))
     obj["return_value"] = newJInt(e.returnValue)
-    obj["metadata"] = newJString(e.metadata)
+    # Recorded bytes: text when well-formed UTF-8, else exact bytes as hex.
+    if isWellFormedUtf8(e.metadata.toOpenArrayByte(0, e.metadata.high)):
+      obj["metadata"] = newJString(e.metadata)
+    else:
+      var hex = newStringOfCap(e.metadata.len * 2)
+      for c in e.metadata:
+        hex.add(toHex(ord(c), 2).toLowerAscii())
+      obj["metadata_hex"] = newJString(hex)
     obj["content_len"] = newJInt(int64(e.content.len))
     obj["content_b64"] = newJString(base64.encode(e.content))
     if e.content.len > 0 and isPrintable(e.content):
