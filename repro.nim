@@ -443,6 +443,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_ffi_exceptions_reach_the_container.nim", binary: "build/test-bin/test_ffi_exceptions_reach_the_container", mm: "arc"),
   TestSpec(source: "tests/test_ffi_source_reload_order.nim", binary: "build/test-bin/test_ffi_source_reload_order", mm: "arc"),
   TestSpec(source: "tests/test_ffi_call_entry_is_the_next_step.nim", binary: "build/test-bin/test_ffi_call_entry_is_the_next_step", mm: "arc"),
+  TestSpec(source: "tests/test_ffi_bodyless_call_args.nim", binary: "build/test-bin/test_ffi_bodyless_call_args", mm: "arc"),
   TestSpec(source: "tests/test_ffi_refused_column_stays_with_its_step.nim", binary: "build/test-bin/test_ffi_refused_column_stays_with_its_step", mm: "arc"),
   TestSpec(source: "tests/test_block_size_is_one_of_three.nim", binary: "build/test-bin/test_block_size_is_one_of_three", mm: "arc"),
   TestSpec(source: "tests/test_open_new_trace_reads_the_declared_root.nim", binary: "build/test-bin/test_open_new_trace_reads_the_declared_root", pool: CtPrintPool, mm: "arc", extraPaths: @["tests"]),
