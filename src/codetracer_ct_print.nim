@@ -23,7 +23,7 @@ when defined(nimPreviewSlimSystem):
 ##     "thread_id" are unsigned 64-bit decimal numbers and may exceed 2^63
 ##     (e.g. "address": 18446744073709551615); read them as unsigned.
 
-import std/[os, parseopt, json, strutils, base64, algorithm]
+import std/[os, parseopt, json, strutils, base64, algorithm, unicode]
 import results
 import codetracer_trace_writer/new_trace_reader
 import codetracer_trace_writer/meta_dat
@@ -79,6 +79,21 @@ proc dataToJsonValue(data: seq[byte]): string =
       hex.add(toHex(int(b), 2).toLowerAscii())
     hex.add("\"")
     return hex
+
+proc bytesAreUtf8(data: seq[byte]): bool =
+  ## Well-formed UTF-8, including the empty sequence.
+  validateUtf8(bytesToUtf8(data)) < 0
+
+proc setRawDataFields(obj: JsonNode, data: seq[byte]) =
+  ## A value's raw CBOR blob, or an I/O payload, on a JSON object.
+  ## ``data_hex`` is always the exact bytes as lowercase hex, so a consumer
+  ## can recover them. ``data`` stays the historical UTF-8 string only when
+  ## the bytes are valid UTF-8. ``escapeJson`` copies every other byte into
+  ## the document unchanged, so leaving an invalid sequence in ``data`` makes
+  ## the whole document invalid UTF-8 and a strict parser rejects it.
+  obj["data_hex"] = newJString(bytesToHexLower(data))
+  if bytesAreUtf8(data):
+    obj["data"] = newJString(bytesToUtf8(data))
 
 # ---------------------------------------------------------------------------
 proc printSummaryV4(reader: var NewTraceReader) =
@@ -364,7 +379,7 @@ proc printJsonV4(reader: var NewTraceReader) =
           ioObj["index"] = unsignedJson(i)
           ioObj["kind"] = newJString($e.kind)
           ioObj["step_id"] = unsignedJson(e.stepId)
-          ioObj["data"] = newJString(bytesToUtf8(e.data))
+          setRawDataFields(ioObj, e.data)
           emit(ioObj)))
 
   writePrettyDocument(stdout, members)
@@ -446,10 +461,10 @@ proc stepEventToJson(reader: var NewTraceReader, gli: GlobalLineIndex,
       if tn.isOk:
         valObj["type_name"] = newJString(tn.get())
       # Decode the CBOR-encoded value bytes into a structured JSON object
-      # matching the ValueRecord variant layout.  Consumers that want the
-      # raw bytes can still get them under `data_bytes_utf8`.
+      # matching the ValueRecord variant layout. The raw bytes are always
+      # `data_hex`; `data` is that blob as a string only when it is UTF-8.
       valObj["value"] = decodeValueBytesToJson(v.data)
-      valObj["data"] = newJString(bytesToUtf8(v.data))
+      setRawDataFields(valObj, v.data)
       nodes.add(valObj)
 
   # IO events at this step
@@ -460,7 +475,7 @@ proc stepEventToJson(reader: var NewTraceReader, gli: GlobalLineIndex,
     ioObj["io_index"] = unsignedJson(ioIndices[idx])
     ioObj["kind"] = newJString($io.kind)
     ioObj["step_id"] = unsignedJson(io.stepId)
-    ioObj["data"] = newJString(bytesToUtf8(io.data))
+    setRawDataFields(ioObj, io.data)
     # The metadata slot, and a correlation marker hoisted out of it when the
     # slot holds one.  `--json-events` used to drop the slot entirely, which
     # made every correlation marker INVISIBLE in this mode while `--full`
@@ -1109,7 +1124,7 @@ proc followV4(filePath: string, pollMs: int) =
           ioObj["io_index"] = unsignedJson(i)
           ioObj["kind"] = newJString($e.kind)
           ioObj["step_id"] = unsignedJson(e.stepId)
-          ioObj["data"] = newJString(bytesToUtf8(e.data))
+          setRawDataFields(ioObj, e.data)
           echo $ioObj
           hadNewEvents = true
       lastIoCount = ic.get()
@@ -1221,6 +1236,12 @@ Output for --full / --events:
   references with addresses, BigInts as base64+hex, etc. Addresses, type ids,
   exception type ids and thread ids are unsigned 64-bit numbers and may
   exceed 2^63.
+
+Output for --json-events, and for the I/O payload of --json and --follow:
+  A value event's raw CBOR blob, and an I/O event's payload, are always
+  `data_hex`: the exact bytes as lowercase hex. `data` is those same bytes
+  as a UTF-8 string when they are valid UTF-8, and the key is omitted
+  otherwise. The document is valid UTF-8 JSON either way.
 """
 
 # ---------------------------------------------------------------------------
