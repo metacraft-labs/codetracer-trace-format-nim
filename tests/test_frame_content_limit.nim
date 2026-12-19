@@ -12,7 +12,8 @@
 ## resident memory stays under 64 MiB throughout. Before the limit, the
 ## reader sized its buffer from the declaration and allocated what the frame
 ## said it held. Control: each container a case damages is first read whole,
-## unchanged.
+## unchanged. A chunk whose frame declares no content size at all, and holds
+## 96 MiB in 3 KiB, is refused the same way, before any of it is decoded.
 ##
 ## **The decode sites are a two-sided set** (`DecodeSites`). The routines of
 ## `src/` that call a zstd decode primitive or read a frame's declared size
@@ -627,6 +628,109 @@ refused("an MCR thread stream's frame (decoding the bundle)",
     var stream = c.addFile("t00000000000").get()
     doAssert c.writeToFile(stream, frameDeclaring(declared)).isOk
     failureOf(decodeNativeDocument(c.toBytes(), NativeOpts())))
+
+# ---------------------------------------------------------------------------
+# A chunk's frame that declares no content size
+# ---------------------------------------------------------------------------
+
+# Every chunk is one frame "so that the frame declares its content size
+# (`Frame_Content_Size` present)", and a reader sizes the chunk's buffer from
+# that declaration after checking it against the limit: a frame that declares
+# none leaves nothing to check, and is refused before any of it is decoded.
+# The frame below holds 96 MiB of content in 3 KiB, which a reader that
+# decoded it to find its size would hold. The control for each case is its
+# container intact, read whole above.
+
+proc undeclaredFrame(blocks: int): seq[byte] =
+  ## A zstd frame with no `Frame_Content_Size` field and no single-segment
+  ## flag, a 128 KiB window, and `blocks` RLE blocks of 128 KiB in four bytes
+  ## each: 96 MiB of content at 768 blocks.
+  result = @[0x28'u8, 0xB5, 0x2F, 0xFD, 0x00, 7'u8 shl 3]
+  for b in 0 ..< blocks:
+    let last = if b + 1 == blocks: 1'u32 else: 0'u32
+    let header = (uint32(128 * 1024) shl 3) or (1'u32 shl 1) or last
+    result.add [byte(header and 0xff), byte((header shr 8) and 0xff),
+      byte((header shr 16) and 0xff), 0x2A'u8]
+
+let undeclared = undeclaredFrame(768)
+
+proc declaresNoSize(refusal: string): bool =
+  "decompressed size" in refusal or "declare its size" in refusal or
+    "declare its content size" in refusal
+
+proc refusedUndeclared(site, names: string, run: proc (): string) =
+  ## `run` reads a container whose chunk is `undeclared`; its refusal must
+  ## say the frame declares no size and name the chunk with `names`.
+  let refusal = run()
+  check(declaresNoSize(refusal) and names in refusal, site &
+    ": a frame that declares no content size is refused by name (got: " &
+    refusal & ")")
+  check(peakResidentBytes() < RssBound, site & ": peak resident memory " &
+    $peakResidentBytes() & " bytes is under " & $RssBound)
+
+block a_container_of_a_few_kilobytes_whose_chunk_declares_no_size:
+  let bytes = rebuilt(base, [("steps.dat", undeclared)], StepStreamMembers)
+  check(bytes.len <= FewKilobytes, "the container whose one chunk declares " &
+    "no size and holds 96 MiB is a few kilobytes: " & $bytes.len & " bytes")
+  refusedUndeclared("steps.dat, its last chunk (opening the step stream)",
+    "step chunk",
+    proc (): string =
+      var r = openNewTraceFromBytes(bytes)
+      if r.isErr: return r.unsafeError
+      failureOf(r.get().stepCount()))
+
+refusedUndeclared("steps.dat, a chunk before the last (reading step 0)",
+  "chunk 0",
+  proc (): string =
+    let idx = memberOf(twoChunks, "steps.idx")
+    let dat = memberOf(twoChunks, "steps.dat")
+    let second = int(readU64LE(idx, 12))
+    var newDat = undeclared
+    newDat.add dat[second .. ^1]
+    var newIdx = idx[0 ..< 4]
+    newIdx.putU64(0)
+    newIdx.putU64(uint64(undeclared.len))
+    let bytes = rebuilt(twoChunks, [("steps.dat", newDat),
+      ("steps.idx", newIdx)])
+    var r = openNewTraceFromBytes(bytes)
+    if r.isErr: return r.unsafeError
+    var t = r.get()
+    let n = t.stepCount()
+    if n.isErr: return n.unsafeError
+    failureOf(t.step(0)))
+
+for (stream, member, names) in [("values", "values.dat", "value chunk"),
+    ("calls", "calls.dat", "call chunk"),
+    ("events", "events.dat", "event chunk")]:
+  refusedUndeclared(member & ", its last chunk", names,
+    proc (): string =
+      let bytes = rebuilt(base, [(member, undeclared)])
+      var r = openNewTraceFromBytes(bytes)
+      if r.isErr: return r.unsafeError
+      var t = r.get()
+      case stream
+      of "values": failureOf(t.valueCount())
+      of "calls": failureOf(t.callCount())
+      else: failureOf(t.ioEventCount()))
+
+refusedUndeclared("spans.dat, a chunk (reading span 0)", "span chunk",
+  proc (): string =
+    let bytes = rebuilt(base, [("spans.dat", undeclared)])
+    let r = initSpanStreamReader(bytes, SmallBlocks)
+    if r.isErr: return r.unsafeError
+    var spans = r.get()
+    failureOf(spans.readSpan(0)))
+
+refusedUndeclared("step-map.ns, a chunk (loading the whole map)",
+  "step-map.ns: chunk 0",
+  proc (): string =
+    let m = memberOf(base, StepMapFileName)
+    var map = m[0 ..< StepMapHeaderSize + StepMapChunkEntrySize]
+    map.add undeclared
+    let bytes = rebuilt(base, [(StepMapFileName, map)])
+    var r = openStepMapIn(bytes)
+    if r.isErr: return r.unsafeError
+    failureOf(r.get().loadAll()))
 
 # ct-print, which every recorder's tests shell out to: before the limit it
 # aborted out of memory on this container, sizing a buffer for the 64 GiB.
