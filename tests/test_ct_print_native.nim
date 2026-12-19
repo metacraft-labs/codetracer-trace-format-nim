@@ -62,7 +62,8 @@ let
 
 proc buildSyntheticBundle(osKind = 0'u8, withDat = true,
                           withIdx = true, recordingMode = "mcr",
-                          poisonLegacyJson = false): seq[byte] =
+                          poisonLegacyJson = false,
+                          osMetadata = "stdout"): seq[byte] =
   ## A small native MCR bundle:
   ##   meta.dat     — program/args/workdir, recorderId `recordingMode`, and
   ##                  MCR fields (platform=linux, tick source "none",
@@ -74,7 +75,8 @@ proc buildSyntheticBundle(osKind = 0'u8, withDat = true,
   ##   t00000000000 — 2 thread events (lock acquire begin/success)
   ##   t00000000001 — 1 thread event (write syscall, payload "hi\n")
   ##   eventlog.dat + eventlog.idx — 1 OS event of kind `osKind`
-  ##                  (0 = elkWrite: the write of "hi\n" to stdout)
+  ##                  (0 = elkWrite: the write of "hi\n" to stdout), whose
+  ##                  metadata slot holds `osMetadata`
   var ctfs = createCtfs()
 
   let meta = writeMetaDatToBuffer(
@@ -118,7 +120,7 @@ proc buildSyntheticBundle(osKind = 0'u8, withDat = true,
   if withDat:
     let entry = encodeOsEntry(geid = 3'u64, tick = 200'u64, tid = Tid1,
                               kind = osKind, fd = 1'i32, returnValue = 3'i64,
-                              metadata = "stdout", content = writePayload)
+                              metadata = osMetadata, content = writePayload)
     var datFile = ctfs.addFile(EventLogDat).get()
     doAssert ctfs.writeToFile(datFile, encodeOsEventLogChunk(@[entry])).isOk
   if withIdx:
@@ -240,6 +242,23 @@ proc test_os_event_decoded() =
       found = true
   doAssert found, "expected an elkWrite OS event"
   echo "[ok] test_os_event_decoded"
+
+proc test_os_event_metadata_that_is_not_utf8_is_hex() =
+  ## The slot is recorded bytes. Copied into `metadata` as-is, a byte string
+  ## that is not UTF-8 (here "a" and the surrogate U+D800, which
+  ## `std/unicode.validateUtf8` accepts) makes the document invalid UTF-8;
+  ## it goes out as its exact bytes in `metadata_hex` instead.
+  let doc = fullDoc(buildSyntheticBundle(osMetadata = "a\xED\xA0\x80"))
+  var found = false
+  for ev in doc["events"].elems:
+    if ev["kind"].getStr == "os_event":
+      doAssert not ev.hasKey("metadata"),
+        "metadata that is not UTF-8 was printed as a string: " & $ev
+      doAssert ev["metadata_hex"].getStr == "61eda080", $ev
+      found = true
+  doAssert found, "expected an elkWrite OS event"
+  doAssert "\xED" notin $doc, "the document still carries the raw bytes"
+  echo "[ok] test_os_event_metadata_that_is_not_utf8_is_hex"
 
 proc test_thread_start_event_present() =
   ## The bundle uses lock-acquire events as a stand-in for the real thread
@@ -441,6 +460,7 @@ test_thread_id_field_per_event()
 test_event_ordering_by_geid()
 test_thread_event_payload_decoded()
 test_os_event_decoded()
+test_os_event_metadata_that_is_not_utf8_is_hex()
 test_thread_start_event_present()
 test_determinism()
 test_strip_paths()

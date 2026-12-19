@@ -22,6 +22,11 @@ when defined(nimPreviewSlimSystem):
 ##   - a reference's "address", every "type_id", "exception_type_id" and
 ##     "thread_id" are unsigned 64-bit decimal numbers and may exceed 2^63
 ##     (e.g. "address": 18446744073709551615); read them as unsigned.
+##
+## Recorded bytes (a value's CBOR blob, an I/O payload and its metadata slot,
+## a raise's message) reach a JSON string only when they are well-formed
+## UTF-8 (`utf8_bytes.isWellFormedUtf8`); otherwise they are printed as
+## `*_hex` / `bytes_b64`. `printHelp` lists the fields.
 
 import std/[os, parseopt, json, strutils, base64, algorithm]
 import results
@@ -79,6 +84,18 @@ proc dataToJsonValue(data: seq[byte]): string =
       hex.add(toHex(int(b), 2).toLowerAscii())
     hex.add("\"")
     return hex
+
+proc setRawDataFields(obj: JsonNode, data: seq[byte]) =
+  ## A value's raw CBOR blob, or an I/O payload, on a JSON object.
+  ## ``data_hex`` is always the exact bytes as lowercase hex, so a consumer
+  ## can recover them. ``data`` stays the historical UTF-8 string only when
+  ## the bytes are well-formed UTF-8 (``isWellFormedUtf8``). ``escapeJson``
+  ## copies every other byte into the document unchanged, so leaving an
+  ## invalid sequence in ``data`` makes the whole document invalid UTF-8 and
+  ## a strict parser rejects it.
+  obj["data_hex"] = newJString(bytesToHexLower(data))
+  if isWellFormedUtf8(data):
+    obj["data"] = newJString(bytesToUtf8(data))
 
 # ---------------------------------------------------------------------------
 proc printSummaryV4(reader: var NewTraceReader) =
@@ -364,7 +381,7 @@ proc printJsonV4(reader: var NewTraceReader) =
           ioObj["index"] = unsignedJson(i)
           ioObj["kind"] = newJString($e.kind)
           ioObj["step_id"] = unsignedJson(e.stepId)
-          ioObj["data"] = newJString(bytesToUtf8(e.data))
+          setRawDataFields(ioObj, e.data)
           emit(ioObj)))
 
   writePrettyDocument(stdout, members)
@@ -446,10 +463,10 @@ proc stepEventToJson(reader: var NewTraceReader, gli: GlobalLineIndex,
       if tn.isOk:
         valObj["type_name"] = newJString(tn.get())
       # Decode the CBOR-encoded value bytes into a structured JSON object
-      # matching the ValueRecord variant layout.  Consumers that want the
-      # raw bytes can still get them under `data_bytes_utf8`.
+      # matching the ValueRecord variant layout. The raw bytes are always
+      # `data_hex`; `data` is that blob as a string only when it is UTF-8.
       valObj["value"] = decodeValueBytesToJson(v.data)
-      valObj["data"] = newJString(bytesToUtf8(v.data))
+      setRawDataFields(valObj, v.data)
       nodes.add(valObj)
 
   # IO events at this step
@@ -460,7 +477,7 @@ proc stepEventToJson(reader: var NewTraceReader, gli: GlobalLineIndex,
     ioObj["io_index"] = unsignedJson(ioIndices[idx])
     ioObj["kind"] = newJString($io.kind)
     ioObj["step_id"] = unsignedJson(io.stepId)
-    ioObj["data"] = newJString(bytesToUtf8(io.data))
+    setRawDataFields(ioObj, io.data)
     # The metadata slot, and a correlation marker hoisted out of it when the
     # slot holds one.  `--json-events` used to drop the slot entirely, which
     # made every correlation marker INVISIBLE in this mode while `--full`
@@ -1109,7 +1126,7 @@ proc followV4(filePath: string, pollMs: int) =
           ioObj["io_index"] = unsignedJson(i)
           ioObj["kind"] = newJString($e.kind)
           ioObj["step_id"] = unsignedJson(e.stepId)
-          ioObj["data"] = newJString(bytesToUtf8(e.data))
+          setRawDataFields(ioObj, e.data)
           echo $ioObj
           hadNewEvents = true
       lastIoCount = ic.get()
@@ -1212,7 +1229,9 @@ Output for --full / --events:
     - "step":         step_index, path_id, line, path, step_kind,
                       function_id, function, depth, vars[]
     - "io":           io_kind (the EventLogKind name: Write, ReadFile, Error, EvmEvent, ...), io_index, step_id,
-                      bytes_b64, bytes_len, [text]
+                      bytes_b64, bytes_len, [text], [metadata | metadata_hex]
+    - "raise":        step_index, exception_type_id,
+                      exception_message | exception_message_hex
     - "call_exit":    call_key, function_id, function, exit_step, depth,
                       return_value, [exception]
   Variable values, call args, and return values are decoded from CBOR into
@@ -1221,6 +1240,19 @@ Output for --full / --events:
   references with addresses, BigInts as base64+hex, etc. Addresses, type ids,
   exception type ids and thread ids are unsigned 64-bit numbers and may
   exceed 2^63.
+
+Output for --json-events, and for the I/O payload of --json and --follow:
+  A value event's raw CBOR blob, and an I/O event's payload, are always
+  `data_hex`: the exact bytes as lowercase hex. `data` is those same bytes
+  as a string when they are well-formed UTF-8, and is omitted otherwise.
+
+Recorded bytes in JSON output:
+  A field that copies recorded bytes into a string is present only when
+  those bytes are well-formed UTF-8 (RFC 3629): `data`, the --full/--events
+  I/O `text` (which also needs printable bytes), an I/O event's `metadata`
+  and a raise's `exception_message`. Otherwise the exact bytes are still
+  there: `data_hex` and `bytes_b64` always, `metadata_hex` in place of
+  `metadata`, and `exception_message_hex` in place of `exception_message`.
 """
 
 # ---------------------------------------------------------------------------

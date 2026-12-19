@@ -57,21 +57,22 @@ const
   ## standing behind it. Each is reachable only by a caller that writes its own
   ## `extern` declaration, which is the same footgun in a different position.
   ##
-  ## The list is NINE, and the ninth is why this is a test and not a one-off
-  ## script. The GDH-M6 review first ran the comparison as an ad-hoc regex over
-  ## the same two files and got EIGHT: it missed
-  ## `trace_writer_record_empty_filter_provenance`, whose signature wraps onto
-  ## a second line before its pragma. The parse below — the one the shipped
-  ## `test_freestanding_writer_surface.nim` already uses, attributing a pragma
-  ## line to the `proc` above it — found all nine. An audit that is retyped
-  ## each time it is wanted is an audit with a different answer each time.
+  ## The list is eight. It was nine when the GDH-M6 review wrote it, and that
+  ## ninth entry is why this is a test and not a one-off script: the review
+  ## first ran the comparison as an ad-hoc regex over the same two files and
+  ## got eight, missing `trace_writer_record_empty_filter_provenance`, whose
+  ## signature wraps onto a second line before its pragma. The parse below —
+  ## the one the shipped `test_freestanding_writer_surface.nim` already uses,
+  ## attributing a pragma line to the `proc` above it — found all nine. An
+  ## audit that is retyped each time it is wanted is an audit with a different
+  ## answer each time. `trace_writer_register_call_arg` has since been
+  ## declared in the header and struck off here, as the rule above requires.
   UndeclaredBacklog = [
     "trace_writer_add_filter_provenance",
     "trace_writer_enable_column_aware_steps",
     "trace_writer_enable_column_breakpoints_support",
     "trace_writer_enable_column_motions_support",
     "trace_writer_record_empty_filter_provenance",
-    "trace_writer_register_call_arg",
     "trace_writer_register_delta_column",
     "trace_writer_register_path_with_line_lengths",
     "trace_writer_set_args",

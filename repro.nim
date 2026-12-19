@@ -420,6 +420,9 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_ct_print_agreement.nim", binary: "build/test-bin/test_ct_print_agreement", pool: CtPrintPool, extraPaths: @["tests"]),
   TestSpec(source: "tests/test_ct_print_full_large_unsigned.nim", binary: "build/test-bin/test_ct_print_full_large_unsigned", pool: CtPrintPool, extraPaths: @["tests"]),
   TestSpec(source: "tests/test_ct_print_full_streams.nim", binary: "build/test-bin/test_ct_print_full_streams", pool: CtPrintPool, extraPaths: @["tests"]),
+  # Recorded bytes in every JSON mode: well-formed UTF-8 output, exact
+  # round trip through the hex/base64 fields. Compiles ct-print at runtime.
+  TestSpec(source: "tests/test_ct_print_json_recorded_bytes.nim", binary: "build/test-bin/test_ct_print_json_recorded_bytes", pool: CtPrintPool, extraPaths: @["tests"]),
   TestSpec(source: "tests/test_call_for_step_matches_reference.nim", binary: "build/test-bin/test_call_for_step_matches_reference"),
   TestSpec(source: "tests/test_logical_step_count.nim", binary: "build/test-bin/test_logical_step_count", pool: CtPrintPool, mm: "arc", extraPaths: @["tests"]),
   TestSpec(source: "tests/test_frame_content_limit.nim", binary: "build/test-bin/test_frame_content_limit", pool: CtPrintPool, extraPaths: @["tests"]),
@@ -445,6 +448,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_ffi_exceptions_reach_the_container.nim", binary: "build/test-bin/test_ffi_exceptions_reach_the_container", mm: "arc"),
   TestSpec(source: "tests/test_ffi_source_reload_order.nim", binary: "build/test-bin/test_ffi_source_reload_order", mm: "arc"),
   TestSpec(source: "tests/test_ffi_call_entry_is_the_next_step.nim", binary: "build/test-bin/test_ffi_call_entry_is_the_next_step", mm: "arc"),
+  TestSpec(source: "tests/test_ffi_bodyless_call_args.nim", binary: "build/test-bin/test_ffi_bodyless_call_args", mm: "arc"),
   TestSpec(source: "tests/test_ffi_refused_column_stays_with_its_step.nim", binary: "build/test-bin/test_ffi_refused_column_stays_with_its_step", mm: "arc"),
   TestSpec(source: "tests/test_block_size_is_one_of_three.nim", binary: "build/test-bin/test_block_size_is_one_of_three", mm: "arc"),
   TestSpec(source: "tests/test_open_new_trace_reads_the_declared_root.nim", binary: "build/test-bin/test_open_new_trace_reads_the_declared_root", pool: CtPrintPool, mm: "arc", extraPaths: @["tests"]),
@@ -503,267 +507,275 @@ package codetracer_trace_format_nim:
     name: "ct-print"
 
   build:
-    # ---- ct-print (the `default` collection) -------------------------
-    #
-    # Mirrors the nimble ``buildCtPrint`` task
-    # (``codetracer_trace_format.nimble`` ``nim c -d:release --mm:arc
-    # -p:src -o:ct-print src/codetracer_ct_print.nim``). The output is the
-    # repo-root ``ct-print`` so downstream recorder tests find it at the
-    # fixed sibling path ``../codetracer-trace-format-nim/ct-print``. The
-    # edge comes from ``build_writer_artifacts.buildCtPrint``, the same
-    # constructor the recorder recipes import so that their test graphs
-    # build this prerequisite; the flags are written down once, there.
-    let toolPaths = declaredToolPaths(toolPathsFile.value)
-    let zstdIncludeDir = declaredToolPath(toolPaths, "CT_ZSTD_INCLUDE_DIR")
-    let zstdLibraryFile = (when defined(windows): declaredToolPath(toolPaths, "CT_ZSTD_LIBRARY_FILE") else: "")
-    let zstdLibDir = (when defined(windows): "" else: declaredToolPath(toolPaths, "CT_ZSTD_LIB_DIR"))
-    when defined(windows):
-      doAssert zstdIncludeDir.isAbsolute and dirExists(zstdIncludeDir) and
-        fileExists(zstdIncludeDir / "zstd.h") and
-        zstdLibraryFile.isAbsolute and fileExists(zstdLibraryFile),
-        "owning Windows builds require the declared Zstd header tree and library file"
-    else:
-      doAssert zstdIncludeDir.isAbsolute and zstdLibDir.isAbsolute,
-        "owning typed builds require declared Zstd include/library paths"
-    let zstdInputs = (when defined(windows): @[zstdIncludeDir, zstdLibraryFile]
-                     else: @[zstdIncludeDir / "zstd.h", zstdLibDir])
-    var nimDependencyDirs: seq[string] = @[]
-    for key in ["CT_NIM_STEW_SRC", "CT_NIM_RESULTS_SRC", "CT_NIM_UNITTEST2_SRC"]:
-      let dependencyDir = declaredToolPath(toolPaths, key)
-      doAssert dependencyDir.isAbsolute and dirExists(dependencyDir),
-        "owning builds require complete declared Nim source dependency: " & key
-      nimDependencyDirs.add(dependencyDir)
-    let ctPrintBuild = buildCtPrint(".", nativeIncludeDir = zstdIncludeDir,
-      nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
-
-    # The other shipping artifacts the ``Justfile`` ``build`` recipe builds
-    # next to ``ct-print`` (``nimble buildCtSpace`` / ``buildCtfsSalvage`` /
-    # ``buildStaticLib``), from the same constructors module so each flag list
-    # is written once. ``ct-space`` and ``ctfs-salvage`` land at the repo
-    # root like ``ct-print``; the static library is the archive the Rust
-    # adapter crate links, and the FFI test edges below consume it.
-    let ctSpaceBuild = buildCtSpace(".", nativeIncludeDir = zstdIncludeDir,
-      nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
-    let ctfsSalvageBuild = buildCtfsSalvage(".", nativeIncludeDir = zstdIncludeDir,
-      nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
-    let staticLibBuild = buildStaticLib(".", nativeIncludeDir = zstdIncludeDir,
-      nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
-
-    discard collect("default",
-      @[ctPrintBuild, ctSpaceBuild, ctfsSalvageBuild, staticLibBuild])
-
-    # Opt-in owning producer; no shipping/default or test corpus expansion.
-    discard collect("sharedLib", @[buildSharedLib(".", nativeIncludeDir = zstdIncludeDir, nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)])
-
-    # ---- Test corpus (the `test` / `test-builds` collections) --------
-    #
-    # Two-edge template per file: a compile-only BUILD edge collected into
-    # ``test-builds`` + an EXECUTE edge collected into ``test``. Two
-    # capacity-1 pool sequences the EXECUTE edges of the runtime ct-print
-    # compiles, which run one at a time (see module doc).
-    let ctPrintPool = buildPool(CtPrintPool, 1'u32)
-    discard ctPrintPool
-
-    # Provider construction runs before its own dev environment is active.
-    # Bind the owning manifest's PCRE prefix and the same Zstd metadata output
-    # explicitly rather than depending on the caller compiler search path.
-    let pcreLibDir =
+    # Reprobuild also runs this body while the provider starts, with no request
+    # and so no `toolPathsFile` variant: `declaredToolPaths` would refuse the
+    # empty selection and abort the provider before it registered anything.
+    # That pass's registrations are reset before a real invocation, so it
+    # constructs nothing; a real invocation still requires the variant. The
+    # recorders that build ct-print from here guard their startup pass the
+    # same way.
+    if not providerStartupBodyActive():
+      # ---- ct-print (the `default` collection) -------------------------
+      #
+      # Mirrors the nimble ``buildCtPrint`` task
+      # (``codetracer_trace_format.nimble`` ``nim c -d:release --mm:arc
+      # -p:src -o:ct-print src/codetracer_ct_print.nim``). The output is the
+      # repo-root ``ct-print`` so downstream recorder tests find it at the
+      # fixed sibling path ``../codetracer-trace-format-nim/ct-print``. The
+      # edge comes from ``build_writer_artifacts.buildCtPrint``, the same
+      # constructor the recorder recipes import so that their test graphs
+      # build this prerequisite; the flags are written down once, there.
+      let toolPaths = declaredToolPaths(toolPathsFile.value)
+      let zstdIncludeDir = declaredToolPath(toolPaths, "CT_ZSTD_INCLUDE_DIR")
+      let zstdLibraryFile = (when defined(windows): declaredToolPath(toolPaths, "CT_ZSTD_LIBRARY_FILE") else: "")
+      let zstdLibDir = (when defined(windows): "" else: declaredToolPath(toolPaths, "CT_ZSTD_LIB_DIR"))
       when defined(windows):
-        if toolPaths.hasKey("CT_PCRE_LIB_DIR"):
-          declaredToolPath(toolPaths, "CT_PCRE_LIB_DIR")
-        else: ""
+        doAssert zstdIncludeDir.isAbsolute and dirExists(zstdIncludeDir) and
+          fileExists(zstdIncludeDir / "zstd.h") and
+          zstdLibraryFile.isAbsolute and fileExists(zstdLibraryFile),
+          "owning Windows builds require the declared Zstd header tree and library file"
       else:
-        declaredToolPath(toolPaths, "CT_PCRE_LIB_DIR")
-    let zstdPkgConfigDir = (when defined(windows): ""
-                           else: zstdIncludeDir.parentDir / "lib" / "pkgconfig")
-    when not defined(windows):
-      doAssert pcreLibDir.isAbsolute and dirExists(pcreLibDir),
-        "owning typed builds require the declared PCRE library path"
-      doAssert fileExists(zstdPkgConfigDir / "libzstd.pc"),
-        "owning typed tests require the declared Zstd pkg-config input"
-    # ``test_managed_sender_ci_routes`` (``ciRoutes``) runs the owning dev
-    # shell's MinIO and python3. A test action's PATH holds only the
-    # provisioned tools, so the shell's binaries are bound here, by absolute
-    # path from the tool-path manifest, like the PCRE prefix above. Missing or
-    # wrong, construction stops here: the test has no SKIP arm, and a missing
-    # tool must not become one. The test is POSIX only (``posixOnly``), so
-    # Windows manifests do not carry the two fields.
-    let minioBin = (when defined(windows): ""
-                    else: declaredToolPath(toolPaths, "CT_MINIO_BIN"))
-    let python3Bin = (when defined(windows): ""
-                      else: declaredToolPath(toolPaths, "CT_PYTHON3_BIN"))
-    when not defined(windows):
-      doAssert minioBin.isAbsolute and fileExists(minioBin),
-        "owning typed tests require the declared MinIO binary (CT_MINIO_BIN=" &
-        minioBin & ")"
-      doAssert python3Bin.isAbsolute and fileExists(python3Bin),
-        "owning typed tests require the declared python3 binary " &
-        "(CT_PYTHON3_BIN=" & python3Bin & ")"
-    let executeEnvironment = (when defined(windows): @[( "CT_ZSTD_INCLUDE_DIR", zstdIncludeDir),
-        ("CT_ZSTD_LIBRARY_FILE", zstdLibraryFile)]
-                              else: @[("PKG_CONFIG_PATH", zstdPkgConfigDir)])
-    let executeInputs = (when defined(windows): zstdInputs
-                        else: @[zstdPkgConfigDir / "libzstd.pc"])
+        doAssert zstdIncludeDir.isAbsolute and zstdLibDir.isAbsolute,
+          "owning typed builds require declared Zstd include/library paths"
+      let zstdInputs = (when defined(windows): @[zstdIncludeDir, zstdLibraryFile]
+                       else: @[zstdIncludeDir / "zstd.h", zstdLibDir])
+      var nimDependencyDirs: seq[string] = @[]
+      for key in ["CT_NIM_STEW_SRC", "CT_NIM_RESULTS_SRC", "CT_NIM_UNITTEST2_SRC"]:
+        let dependencyDir = declaredToolPath(toolPaths, key)
+        doAssert dependencyDir.isAbsolute and dirExists(dependencyDir),
+          "owning builds require complete declared Nim source dependency: " & key
+        nimDependencyDirs.add(dependencyDir)
+      let ctPrintBuild = buildCtPrint(".", nativeIncludeDir = zstdIncludeDir,
+        nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
 
-    var testBuildActions: seq[BuildActionDef] = @[]
-    var testExecuteActions: seq[BuildActionDef] = @[]
+      # The other shipping artifacts the ``Justfile`` ``build`` recipe builds
+      # next to ``ct-print`` (``nimble buildCtSpace`` / ``buildCtfsSalvage`` /
+      # ``buildStaticLib``), from the same constructors module so each flag list
+      # is written once. ``ct-space`` and ``ctfs-salvage`` land at the repo
+      # root like ``ct-print``; the static library is the archive the Rust
+      # adapter crate links, and the FFI test edges below consume it.
+      let ctSpaceBuild = buildCtSpace(".", nativeIncludeDir = zstdIncludeDir,
+        nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
+      let ctfsSalvageBuild = buildCtfsSalvage(".", nativeIncludeDir = zstdIncludeDir,
+        nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
+      let staticLibBuild = buildStaticLib(".", nativeIncludeDir = zstdIncludeDir,
+        nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)
 
-    for spec in testSpecs:
-      # The nimble task runs a ``linuxOnly`` file under ``when
-      # defined(linux)``; the edge follows the same host condition.
-      if spec.linuxOnly and not defined(linux):
-        continue
-      if spec.posixOnly and defined(windows):
-        continue
-      let stem = splitFile(spec.binary).name
+      discard collect("default",
+        @[ctPrintBuild, ctSpaceBuild, ctfsSalvageBuild, staticLibBuild])
 
-      # ``test_path_filter`` links libpcre directly so Nim's ``re`` dynlib
-      # ``dlopen`` resolves against the already-loaded library — no runtime
-      # ``LD_LIBRARY_PATH`` needed (the nix ``ld`` wrapper bakes the rpath
-      # in). ``-L<pcreLibDir>`` comes from the manifest's ``CT_PCRE_LIB_DIR``.
-      var extraPassC: seq[string] = @[]
-      var extraPassL: seq[string] = @[]
-      when defined(windows):
-        extraPassC.add("-I" & quoteShell(zstdIncludeDir))
-        extraPassL.add(quoteShell(zstdLibraryFile))
-      else:
-        extraPassC.add("-I" & zstdIncludeDir)
-        extraPassL.add("-L" & zstdLibDir)
-        extraPassL.add("-Wl,-rpath," & zstdLibDir)
-      if spec.pcre:
-        if pcreLibDir.len > 0:
-          extraPassL.add("-L" & pcreLibDir)
-          when not defined(windows):
-            extraPassL.add("-Wl,-rpath," & pcreLibDir)
-        extraPassL.add("-lpcre")
+      # Opt-in owning producer; no shipping/default or test corpus expansion.
+      discard collect("sharedLib", @[buildSharedLib(".", nativeIncludeDir = zstdIncludeDir, nativeLibDir = zstdLibDir, nimDependencyDirs = nimDependencyDirs, nativeLibraryFile = zstdLibraryFile)])
 
-      # Compile ``-d:release`` EXCEPT for ``debugOnly`` files, which the
-      # repo's own ``test`` corpus builds in debug (see ``debugOnly`` doc).
-      var buildDefines = if spec.debugOnly: newSeq[string]() else: @["release"]
-      # Per-file defines the nimble task also passes (see ``defines`` doc).
-      for d in spec.defines:
-        buildDefines.add(d)
-      when defined(windows):
-        buildDefines.add("ctZstdIncludeDir=" & zstdIncludeDir)
-        buildDefines.add("ctZstdLibraryFile=" & zstdLibraryFile)
+      # ---- Test corpus (the `test` / `test-builds` collections) --------
+      #
+      # Two-edge template per file: a compile-only BUILD edge collected into
+      # ``test-builds`` + an EXECUTE edge collected into ``test``. Two
+      # capacity-1 pool sequences the EXECUTE edges of the runtime ct-print
+      # compiles, which run one at a time (see module doc).
+      let ctPrintPool = buildPool(CtPrintPool, 1'u32)
+      discard ctPrintPool
 
-      let edge = buildNimUnittest.build(
-        source = spec.source,
-        binary = spec.binary,
-        defines = buildDefines,
-        paths = @["src"] & spec.extraPaths & nimDependencyDirs,
-        mm = spec.mm,
-        extraPassC = extraPassC,
-        extraPassL = extraPassL,
-        # ``tests/config.nims`` decides the C-ABI tests' ``--nimMainPrefix``
-        # (see ``TestSpec``), so it is an input of every test compile.
-        extraInputs = @["src", "codetracer_trace_format.nimble", "nim.cfg",
-                        "tests/config.nims"] & zstdInputs & nimDependencyDirs &
-          (if spec.pcre and pcreLibDir.len > 0: @[pcreLibDir] else: newSeq[string]()),
-        actionId = "codetracer-trace-format-nim.test_build." & stem)
-      when defined(macosx):
-        appendRegisteredActionToolIdentityRefs(edge.action.id, ["clang"])
-      else:
-        appendRegisteredActionToolIdentityRefs(edge.action.id, ["gcc"])
-      testBuildActions.add(edge.action)
-
-      # The tests that compile ct-print at runtime (``CtPrintPool``, through
-      # ``tests/ct_print_binary.nim``) read the library sources and the Nim
-      # source dependencies when they run, not only when they are built.
-      let compilesCtPrint = spec.pool == CtPrintPool
-      let testExecuteInputs = executeInputs &
-        (if spec.ciRoutes: @[minioBin, python3Bin] else: newSeq[string]()) &
-        (if compilesCtPrint:
-          @["src", "nim.cfg", "tests/ct_print_binary.nim",
-            "tests/runtime_nim_compile.nim"] & nimDependencyDirs
-         else: newSeq[string]())
-      let executeEdge = edge.testBinary.run(
-        actionId = "codetracer-trace-format-nim.test_execute." & stem,
-        pool = spec.pool,
-        extraEnv = executeEnvironment &
-          (if spec.ciRoutes:
-            @[("MINIO_BIN", minioBin), ("PYTHON3_BIN", python3Bin)]
-           else: newSeq[(string, string)]()),
-        extraInputs = testExecuteInputs,
-        registerImplicitName = false)
-      when defined(windows):
-        if compilesCtPrint:
-          appendRegisteredActionToolIdentityRefs(executeEdge.id, ["nim", "gcc", "zstd"])
-      else:
-        appendRegisteredActionToolIdentityRefs(executeEdge.id, ["pkg-config", "nim"])
-        when defined(macosx):
-          appendRegisteredActionToolIdentityRefs(executeEdge.id, ["clang"])
+      # Provider construction runs before its own dev environment is active.
+      # Bind the owning manifest's PCRE prefix and the same Zstd metadata output
+      # explicitly rather than depending on the caller compiler search path.
+      let pcreLibDir =
+        when defined(windows):
+          if toolPaths.hasKey("CT_PCRE_LIB_DIR"):
+            declaredToolPath(toolPaths, "CT_PCRE_LIB_DIR")
+          else: ""
         else:
-          appendRegisteredActionToolIdentityRefs(executeEdge.id, ["gcc"])
-      testExecuteActions.add(executeEdge)
+          declaredToolPath(toolPaths, "CT_PCRE_LIB_DIR")
+      let zstdPkgConfigDir = (when defined(windows): ""
+                             else: zstdIncludeDir.parentDir / "lib" / "pkgconfig")
+      when not defined(windows):
+        doAssert pcreLibDir.isAbsolute and dirExists(pcreLibDir),
+          "owning typed builds require the declared PCRE library path"
+        doAssert fileExists(zstdPkgConfigDir / "libzstd.pc"),
+          "owning typed tests require the declared Zstd pkg-config input"
+      # ``test_managed_sender_ci_routes`` (``ciRoutes``) runs the owning dev
+      # shell's MinIO and python3. A test action's PATH holds only the
+      # provisioned tools, so the shell's binaries are bound here, by absolute
+      # path from the tool-path manifest, like the PCRE prefix above. Missing or
+      # wrong, construction stops here: the test has no SKIP arm, and a missing
+      # tool must not become one. The test is POSIX only (``posixOnly``), so
+      # Windows manifests do not carry the two fields.
+      let minioBin = (when defined(windows): ""
+                      else: declaredToolPath(toolPaths, "CT_MINIO_BIN"))
+      let python3Bin = (when defined(windows): ""
+                        else: declaredToolPath(toolPaths, "CT_PYTHON3_BIN"))
+      when not defined(windows):
+        doAssert minioBin.isAbsolute and fileExists(minioBin),
+          "owning typed tests require the declared MinIO binary (CT_MINIO_BIN=" &
+          minioBin & ")"
+        doAssert python3Bin.isAbsolute and fileExists(python3Bin),
+          "owning typed tests require the declared python3 binary " &
+          "(CT_PYTHON3_BIN=" & python3Bin & ")"
+      let executeEnvironment = (when defined(windows): @[( "CT_ZSTD_INCLUDE_DIR", zstdIncludeDir),
+          ("CT_ZSTD_LIBRARY_FILE", zstdLibraryFile)]
+                                else: @[("PKG_CONFIG_PATH", zstdPkgConfigDir)])
+      let executeInputs = (when defined(windows): zstdInputs
+                          else: @[zstdPkgConfigDir / "libzstd.pc"])
 
-    # ---- C-FFI host tests (``nimble testFfi`` / ``testFfiThreads``) --------
-    #
-    # Hosts written in C that drive the shipped static library through its C
-    # header, which is the interface the Rust adapter crate and the other
-    # native consumers use. POSIX only, like the nimble tasks (``testFfiThreads``
-    # uses pthreads and mmap). Each is a compile edge from ``buildFfiHost``
-    # (the library is a declared input, so a change to the writer re-links and
-    # re-runs the host) plus an execute edge keyed on the host's exit status.
-    # The ``NimUnittestBinary`` handle is only "a binary path to run"; its run
-    # edge is the generic direct-binary runner and does not care that the
-    # binary is C.
-    when not defined(windows):
-      let ffiLib = staticLibraryPath(".")
-      let ffiDir = "./build/ffi-test"
+      var testBuildActions: seq[BuildActionDef] = @[]
+      var testExecuteActions: seq[BuildActionDef] = @[]
 
-      # The three replay-observation symbols are exported from the archive.
-      # The script reads only the archive and ``nm``; it builds nothing.
-      let chokepointEdge = shell(
-        command = "bash tests/check_chokepoint_symbols.sh " & ffiLib,
-        actionId = "codetracer-trace-format-nim.ffi_check.chokepoint_symbols",
-        after = @[staticLibBuild],
-        extraInputs = @["tests/check_chokepoint_symbols.sh", ffiLib])
-      appendRegisteredActionToolIdentityRefs(chokepointEdge.id, ["bash", "nm"])
-      testExecuteActions.add(chokepointEdge)
+      for spec in testSpecs:
+        # The nimble task runs a ``linuxOnly`` file under ``when
+        # defined(linux)``; the edge follows the same host condition.
+        if spec.linuxOnly and not defined(linux):
+          continue
+        if spec.posixOnly and defined(windows):
+          continue
+        let stem = splitFile(spec.binary).name
 
-      # ``tests/test_ffi.c``: the whole C ABI surface against the archive.
-      let ffiHostBuild = buildFfiHost(".", "tests/test_ffi.c",
-        ffiDir & "/test_ffi", archive = [staticLibBuild], archivePath = ffiLib,
-        nativeIncludeDir = zstdIncludeDir, nativeLibDir = zstdLibDir)
-      testBuildActions.add(ffiHostBuild)
-      testExecuteActions.add(NimUnittestBinary(path: ffiDir & "/test_ffi").run(
-        actionId = "codetracer-trace-format-nim.ffi_execute.test_ffi",
-        after = [ffiHostBuild, chokepointEdge], extraInputs = [ffiLib],
-        registerImplicitName = false))
+        # ``test_path_filter`` links libpcre directly so Nim's ``re`` dynlib
+        # ``dlopen`` resolves against the already-loaded library — no runtime
+        # ``LD_LIBRARY_PATH`` needed (the nix ``ld`` wrapper bakes the rpath
+        # in). ``-L<pcreLibDir>`` comes from the manifest's ``CT_PCRE_LIB_DIR``.
+        var extraPassC: seq[string] = @[]
+        var extraPassL: seq[string] = @[]
+        when defined(windows):
+          extraPassC.add("-I" & quoteShell(zstdIncludeDir))
+          extraPassL.add(quoteShell(zstdLibraryFile))
+        else:
+          extraPassC.add("-I" & zstdIncludeDir)
+          extraPassL.add("-L" & zstdLibDir)
+          extraPassL.add("-Wl,-rpath," & zstdLibDir)
+        if spec.pcre:
+          if pcreLibDir.len > 0:
+            extraPassL.add("-L" & pcreLibDir)
+            when not defined(windows):
+              extraPassL.add("-Wl,-rpath," & pcreLibDir)
+          extraPassL.add("-lpcre")
 
-      # ``testFfiThreads``, the shipped-flags half: a writer recorded on a
-      # worker thread that exits before the close, and concurrent writers,
-      # both run under the fixture guardian (``tests/ffi_host_guard.c``),
-      # which reserves a receipt, runs the host with a timeout and writes the
-      # terminal verdict into the receipt. NOT MODELLED: the nimble task's
-      # CONTROLS, which rebuild the archive wrongly (``--threads:on``; no
-      # process lock) and require the host to FAIL. A graph node that must
-      # fail cannot be told from a broken one (see the corpus note above), so
-      # ``nimble testFfiThreads`` remains the authority for those.
-      let guardBuild = buildFfiHost(".", "tests/ffi_host_guard.c",
-        ffiDir & "/host_guard")
-      testBuildActions.add(guardBuild)
-      var threadHostBuilds: seq[BuildActionDef] = @[]
-      for host in ["worker_thread_exit", "concurrent_writers"]:
-        let hostBuild = buildFfiHost(".", "tests/test_ffi_" & host & ".c",
-          ffiDir & "/" & host, archive = [staticLibBuild], archivePath = ffiLib,
-          nativeIncludeDir = zstdIncludeDir, nativeLibDir = zstdLibDir,
-          threads = true)
-        testBuildActions.add(hostBuild)
-        threadHostBuilds.add(hostBuild)
-        let guarded = shell(
-          command = "r=$(" & ffiDir & "/host_guard --reserve " & ffiDir &
-            ") && " & ffiDir & "/host_guard " & ffiDir & "/" & host &
-            " \"$r\" && [ \"$(cat \"$r\")\" = \"$(printf 'FFI-GUARD-RESULT-v1\\nnatural\\n0\\n')\" ]",
-          actionId = "codetracer-trace-format-nim.ffi_execute.threads_" & host,
-          after = [guardBuild, hostBuild],
-          # Timing-bounded thread races: re-observe every run instead of
-          # replaying a cached pass.
-          cacheable = false,
-          extraInputs = @[ffiDir & "/host_guard", ffiDir & "/" & host])
-        appendRegisteredActionToolIdentityRefs(guarded.id, ["sh"])
-        testExecuteActions.add(guarded)
+        # Compile ``-d:release`` EXCEPT for ``debugOnly`` files, which the
+        # repo's own ``test`` corpus builds in debug (see ``debugOnly`` doc).
+        var buildDefines = if spec.debugOnly: newSeq[string]() else: @["release"]
+        # Per-file defines the nimble task also passes (see ``defines`` doc).
+        for d in spec.defines:
+          buildDefines.add(d)
+        when defined(windows):
+          buildDefines.add("ctZstdIncludeDir=" & zstdIncludeDir)
+          buildDefines.add("ctZstdLibraryFile=" & zstdLibraryFile)
 
-    discard collect("test", testExecuteActions)
-    discard collect("test-builds", testBuildActions)
+        let edge = buildNimUnittest.build(
+          source = spec.source,
+          binary = spec.binary,
+          defines = buildDefines,
+          paths = @["src"] & spec.extraPaths & nimDependencyDirs,
+          mm = spec.mm,
+          extraPassC = extraPassC,
+          extraPassL = extraPassL,
+          # ``tests/config.nims`` decides the C-ABI tests' ``--nimMainPrefix``
+          # (see ``TestSpec``), so it is an input of every test compile.
+          extraInputs = @["src", "codetracer_trace_format.nimble", "nim.cfg",
+                          "tests/config.nims"] & zstdInputs & nimDependencyDirs &
+            (if spec.pcre and pcreLibDir.len > 0: @[pcreLibDir] else: newSeq[string]()),
+          actionId = "codetracer-trace-format-nim.test_build." & stem)
+        when defined(macosx):
+          appendRegisteredActionToolIdentityRefs(edge.action.id, ["clang"])
+        else:
+          appendRegisteredActionToolIdentityRefs(edge.action.id, ["gcc"])
+        testBuildActions.add(edge.action)
+
+        # The tests that compile ct-print at runtime (``CtPrintPool``, through
+        # ``tests/ct_print_binary.nim``) read the library sources and the Nim
+        # source dependencies when they run, not only when they are built.
+        let compilesCtPrint = spec.pool == CtPrintPool
+        let testExecuteInputs = executeInputs &
+          (if spec.ciRoutes: @[minioBin, python3Bin] else: newSeq[string]()) &
+          (if compilesCtPrint:
+            @["src", "nim.cfg", "tests/ct_print_binary.nim",
+              "tests/runtime_nim_compile.nim"] & nimDependencyDirs
+           else: newSeq[string]())
+        let executeEdge = edge.testBinary.run(
+          actionId = "codetracer-trace-format-nim.test_execute." & stem,
+          pool = spec.pool,
+          extraEnv = executeEnvironment &
+            (if spec.ciRoutes:
+              @[("MINIO_BIN", minioBin), ("PYTHON3_BIN", python3Bin)]
+             else: newSeq[(string, string)]()),
+          extraInputs = testExecuteInputs,
+          registerImplicitName = false)
+        when defined(windows):
+          if compilesCtPrint:
+            appendRegisteredActionToolIdentityRefs(executeEdge.id, ["nim", "gcc", "zstd"])
+        else:
+          appendRegisteredActionToolIdentityRefs(executeEdge.id, ["pkg-config", "nim"])
+          when defined(macosx):
+            appendRegisteredActionToolIdentityRefs(executeEdge.id, ["clang"])
+          else:
+            appendRegisteredActionToolIdentityRefs(executeEdge.id, ["gcc"])
+        testExecuteActions.add(executeEdge)
+
+      # ---- C-FFI host tests (``nimble testFfi`` / ``testFfiThreads``) --------
+      #
+      # Hosts written in C that drive the shipped static library through its C
+      # header, which is the interface the Rust adapter crate and the other
+      # native consumers use. POSIX only, like the nimble tasks (``testFfiThreads``
+      # uses pthreads and mmap). Each is a compile edge from ``buildFfiHost``
+      # (the library is a declared input, so a change to the writer re-links and
+      # re-runs the host) plus an execute edge keyed on the host's exit status.
+      # The ``NimUnittestBinary`` handle is only "a binary path to run"; its run
+      # edge is the generic direct-binary runner and does not care that the
+      # binary is C.
+      when not defined(windows):
+        let ffiLib = staticLibraryPath(".")
+        let ffiDir = "./build/ffi-test"
+
+        # The three replay-observation symbols are exported from the archive.
+        # The script reads only the archive and ``nm``; it builds nothing.
+        let chokepointEdge = shell(
+          command = "bash tests/check_chokepoint_symbols.sh " & ffiLib,
+          actionId = "codetracer-trace-format-nim.ffi_check.chokepoint_symbols",
+          after = @[staticLibBuild],
+          extraInputs = @["tests/check_chokepoint_symbols.sh", ffiLib])
+        appendRegisteredActionToolIdentityRefs(chokepointEdge.id, ["bash", "nm"])
+        testExecuteActions.add(chokepointEdge)
+
+        # ``tests/test_ffi.c``: the whole C ABI surface against the archive.
+        let ffiHostBuild = buildFfiHost(".", "tests/test_ffi.c",
+          ffiDir & "/test_ffi", archive = [staticLibBuild], archivePath = ffiLib,
+          nativeIncludeDir = zstdIncludeDir, nativeLibDir = zstdLibDir)
+        testBuildActions.add(ffiHostBuild)
+        testExecuteActions.add(NimUnittestBinary(path: ffiDir & "/test_ffi").run(
+          actionId = "codetracer-trace-format-nim.ffi_execute.test_ffi",
+          after = [ffiHostBuild, chokepointEdge], extraInputs = [ffiLib],
+          registerImplicitName = false))
+
+        # ``testFfiThreads``, the shipped-flags half: a writer recorded on a
+        # worker thread that exits before the close, and concurrent writers,
+        # both run under the fixture guardian (``tests/ffi_host_guard.c``),
+        # which reserves a receipt, runs the host with a timeout and writes the
+        # terminal verdict into the receipt. NOT MODELLED: the nimble task's
+        # CONTROLS, which rebuild the archive wrongly (``--threads:on``; no
+        # process lock) and require the host to FAIL. A graph node that must
+        # fail cannot be told from a broken one (see the corpus note above), so
+        # ``nimble testFfiThreads`` remains the authority for those.
+        let guardBuild = buildFfiHost(".", "tests/ffi_host_guard.c",
+          ffiDir & "/host_guard")
+        testBuildActions.add(guardBuild)
+        var threadHostBuilds: seq[BuildActionDef] = @[]
+        for host in ["worker_thread_exit", "concurrent_writers"]:
+          let hostBuild = buildFfiHost(".", "tests/test_ffi_" & host & ".c",
+            ffiDir & "/" & host, archive = [staticLibBuild], archivePath = ffiLib,
+            nativeIncludeDir = zstdIncludeDir, nativeLibDir = zstdLibDir,
+            threads = true)
+          testBuildActions.add(hostBuild)
+          threadHostBuilds.add(hostBuild)
+          let guarded = shell(
+            command = "r=$(" & ffiDir & "/host_guard --reserve " & ffiDir &
+              ") && " & ffiDir & "/host_guard " & ffiDir & "/" & host &
+              " \"$r\" && [ \"$(cat \"$r\")\" = \"$(printf 'FFI-GUARD-RESULT-v1\\nnatural\\n0\\n')\" ]",
+            actionId = "codetracer-trace-format-nim.ffi_execute.threads_" & host,
+            after = [guardBuild, hostBuild],
+            # Timing-bounded thread races: re-observe every run instead of
+            # replaying a cached pass.
+            cacheable = false,
+            extraInputs = @[ffiDir & "/host_guard", ffiDir & "/" & host])
+          appendRegisteredActionToolIdentityRefs(guarded.id, ["sh"])
+          testExecuteActions.add(guarded)
+
+      discard collect("test", testExecuteActions)
+      discard collect("test-builds", testBuildActions)

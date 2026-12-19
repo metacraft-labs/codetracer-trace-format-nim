@@ -434,6 +434,12 @@ task test, "Run all tests":
   # 32 GB and ~20 minutes on an 11 MB trace. Builds ct-print through
   # `tests/ct_print_binary.nim`, hence `-p:tests`.
   exec "nim c -r -d:release -p:src -p:tests tests/test_ct_print_full_streams.nim"
+  # ct-print's JSON modes used to copy recorded bytes (value blobs, I/O
+  # payloads and metadata, exception messages) into strings byte for byte,
+  # so their output was not valid UTF-8. Every mode must now print
+  # well-formed UTF-8 and round-trip those bytes through a hex/base64 field.
+  # Builds ct-print through `tests/ct_print_binary.nim`, hence `-p:tests`.
+  exec "nim c -r -d:release -p:src -p:tests tests/test_ct_print_json_recorded_bytes.nim"
   # `NewTraceReader.callForStep` / `enclosingCallKey` answer exactly their
   # definition on every step of a deep and wide call tree (shared exit steps
   # at close, a drained entry past the last step, stepless callees), checked
@@ -502,6 +508,11 @@ task test, "Run all tests":
   # A call registered through the C ABI begins at the next step, never at the
   # step pending when it arrived.
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_call_entry_is_the_next_step.nim"
+  # A call that emits no step must not leave the argument values staged after
+  # its `register_call` pending for the caller's next step (they stay on the
+  # call record), nor take the caller's own staged values with it. Same
+  # FFI-`include` compile requirements as the tests above.
+  exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_bodyless_call_args.nim"
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_refused_column_stays_with_its_step.nim"
   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_block_size_is_one_of_three.nim"
   # Every open entry point -- by path, from bytes, `refresh`, the C ABI and
