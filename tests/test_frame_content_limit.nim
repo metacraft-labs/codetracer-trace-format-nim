@@ -18,9 +18,11 @@
 ## `src/` that call a zstd decode primitive or read a frame's declared size
 ## are found by reading the sources, and must be exactly the listed ones: a
 ## new decode site fails here until it is listed (and given a case below), and
-## a listed routine that no longer decodes fails too. Each listed routine must
-## call `checkFrameContentSize`, and each has a case that drives a frame over
-## the limit through it.
+## a listed routine that no longer decodes fails too. A routine that inflates
+## zstd data that is not a container's frame (a storage-query response) is
+## listed apart, in `OtherInputSites`, with the ceiling it holds instead.
+## Each listed routine must call `checkFrameContentSize`, and each has a case
+## that drives a frame over the limit through it.
 ##
 ## **A case first offers its site a frame one byte over the limit**, which a
 ## site without the check allocates harmlessly (a gibibyte, untouched or
@@ -197,10 +199,21 @@ const
     ## Every routine of `src/` that inflates a zstd frame out of a container
     ## or reads the content size one declares. `zstd_bindings.nim` declares
     ## the primitives and is not a site.
-  DecodePrimitives = ["ZSTD_decompress", "ZSTD_getFrameContentSize",
+  OtherInputSites = [
+    ("codetracer_ctfs/query_protocol.nim", "unwrapResponse"),
+  ]
+    ## Routines that inflate zstd data that is not a container's frame, and
+    ## hold it to a ceiling of their own instead of the frame limit:
+    ## `unwrapResponse` inflates a storage-query response, never into more
+    ## than the caller's `maxBytes` (`DefaultMaxResponseBytes`, 64 MiB). They
+    ## are found by the same reading of the sources, and an entry that no
+    ## longer decodes fails like a listed site.
+  DecodePrimitives =["ZSTD_decompress", "ZSTD_getFrameContentSize",
     "ZSTD_getDecompressedSize", "zstdDecompressShared"]
-    ## Prefixes: `ZSTD_decompress` covers `ZSTD_decompressDCtx`,
-    ## `ZSTD_decompressStream` and every other entry point of that family.
+    ## Prefixes, compared as Nim compares identifiers (`nimIdentKey`):
+    ## `ZSTD_decompress` covers `ZSTD_decompressDCtx`,
+    ## `ZSTD_decompressStream` and every other entry point of that family,
+    ## however a call spells them.
   RoutineKeywords = ["proc", "func", "iterator", "template", "method",
     "converter", "macro"]
 
@@ -240,6 +253,62 @@ proc routineStartedBy(code: string): string =
 
 type Site = tuple[file, routine: string]
 
+proc nimIdentKey(s: string): string =
+  ## An identifier as Nim compares it: the first character as written, the
+  ## rest lowercased, underscores dropped. `ZSTD_decompressDCtx` and
+  ## `ZSTDdecompressdctx` are one routine, and a substring test sees one of
+  ## them.
+  if s.len == 0: return ""
+  result.add s[0]
+  for c in s[1 .. ^1]:
+    if c != '_': result.add toLowerAscii(c)
+
+proc identifiers(code: string): seq[string] =
+  ## The identifier tokens of `code`, each whole: a name that merely contains
+  ## a primitive's is not that primitive.
+  var token = ""
+  for c in code & " ":
+    if c in {'A'..'Z', 'a'..'z', '0'..'9', '_', '\x80'..'\xFF'}:
+      token.add c
+    else:
+      if token.len > 0 and token[0] notin {'0'..'9'}: result.add token
+      token = ""
+
+proc isPrimitive(token: string): bool =
+  let key = nimIdentKey(token)
+  for p in DecodePrimitives:
+    if key.startsWith(nimIdentKey(p)): return true
+  false
+
+proc sitesIn(rel, text: string, found, checked: var HashSet[Site]) =
+  ## Add to `found` every `(rel, routine)` of `text` whose code calls a
+  ## decode primitive, and to `checked` those whose code calls
+  ## `checkFrameContentSize`.
+  var stack: seq[(int, string)]
+  var inString = false
+  for raw in text.splitLines():
+    let code = codeOf(raw, inString)
+    if code.strip().len == 0: continue
+    let indent = code.len - code.strip(trailing = false).len
+    # `): T =` closes a signature whose parameters ran over several lines;
+    # it is still the routine's own line, not the end of it.
+    while stack.len > 0 and stack[^1][0] >= indent and
+        not code.strip().startsWith(")"):
+      discard stack.pop()
+    let started = routineStartedBy(code)
+    if started.len > 0:
+      stack.add((indent, started))
+    let routine = if stack.len > 0: stack[^1][1] else: "<module>"
+    var tokens = identifiers(code)
+    # A routine of that name being declared is not a call of it.
+    let declared = tokens.find(started)
+    if started.len > 0 and declared >= 0: tokens.delete(declared)
+    for t in tokens:
+      if isPrimitive(t):
+        found.incl((rel, routine))
+      if nimIdentKey(t) == nimIdentKey("checkFrameContentSize"):
+        checked.incl((rel, routine))
+
 proc decodeSitesInSources(): tuple[sites: seq[Site], checked: HashSet[Site]] =
   ## Every `(file, routine)` of `src/` whose code calls a decode primitive,
   ## and those of them whose code calls `checkFrameContentSize`.
@@ -250,38 +319,48 @@ proc decodeSitesInSources(): tuple[sites: seq[Site], checked: HashSet[Site]] =
     if rel in ["codetracer_ctfs/zstd_bindings.nim",
         "codetracer_ctfs/frame_limit.nim"]:
       continue
-    var stack: seq[(int, string)]
-    var inString = false
-    for raw in lines(path):
-      let code = codeOf(raw, inString)
-      if code.strip().len == 0: continue
-      let indent = code.len - code.strip(trailing = false).len
-      # `): T =` closes a signature whose parameters ran over several lines;
-      # it is still the routine's own line, not the end of it.
-      while stack.len > 0 and stack[^1][0] >= indent and
-          not code.strip().startsWith(")"):
-        discard stack.pop()
-      let started = routineStartedBy(code)
-      if started.len > 0:
-        stack.add((indent, started))
-      let routine = if stack.len > 0: stack[^1][1] else: "<module>"
-      for p in DecodePrimitives:
-        # A call of the primitive, not a routine of that name being declared.
-        if p in code and p notin started:
-          found.incl((rel, routine))
-      if "checkFrameContentSize" in code:
-        result.checked.incl((rel, routine))
+    sitesIn(rel, readFile(path), found, result.checked)
   for s in found: result.sites.add s
   result.sites.sort()
+
+block the_census_compares_identifiers_as_nim_does:
+  # Both directions: a call the compiler resolves to a primitive is seen
+  # however it is spelled, and a name that only contains a primitive's, or a
+  # comment that names one, is not a call.
+  check(nimIdentKey("ZSTD_decompressDCtx") == nimIdentKey("ZSTDdecompressdctx"),
+    "the identifier key ignores underscores and case after the first letter")
+  var found, checked: HashSet[Site]
+  sitesIn("probe.nim", "proc spelled(ctx: pointer) =\n" &
+    "  discard ZSTDdecompressdctx(ctx, nil, 0, nil, 0)\n" &
+    "  discard checkFrame_ContentSize(1, \"x\")\n" &
+    "proc contained() =\n" &
+    "  discard myZSTD_decompressHelper()\n" &
+    "  # ZSTD_decompress is named here and not called\n" &
+    "proc ZSTD_getFrameContentSize*(src: pointer): culonglong\n",
+    found, checked)
+  check(("probe.nim", "spelled") in found,
+    "a call spelled without the underscore is a decode site")
+  check(("probe.nim", "spelled") in checked,
+    "a check spelled with an underscore is the check")
+  check(("probe.nim", "contained") notin found,
+    "a name that contains a primitive's is not a decode site")
+  check(found.len == 1, "a declaration of a primitive is not a call of it")
 
 block the_decode_sites_are_the_listed_ones_and_each_checks_the_limit:
   let (inSources, checked) = decodeSitesInSources()
   var listed: seq[Site]
   for (f, r) in DecodeSites: listed.add((f, r))
   listed.sort()
+  var other: seq[Site]
+  for (f, r) in OtherInputSites: other.add((f, r))
   for s in inSources:
-    check(s in listed, "decode site " & s.file & " " & s.routine &
-      " is listed in DecodeSites")
+    check(s in listed or s in other, "decode site " & s.file & " " &
+      s.routine & " is listed in DecodeSites")
+  for s in other:
+    check(s in inSources, "other-input decode site " & s.file & " " &
+      s.routine & " still decodes")
+    check(s notin listed, s.file & " " & s.routine &
+      " is listed once, as a container site or as another input's")
   for s in listed:
     check(s in inSources, "listed decode site " & s.file & " " & s.routine &
       " still decodes")
