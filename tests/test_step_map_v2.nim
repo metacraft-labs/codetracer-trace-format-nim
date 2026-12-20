@@ -194,6 +194,22 @@ block a_chunk_of_more_than_one_frame_is_refused:
     let one = r.lookup(0, 3)
     doAssert one.isErr and "step-map.ns: chunk 0" in one.error and
       says in one.error, name & ": " & $one
+  # Every frame of a chunk declares its content size, a frame after the
+  # chunk's own too: one that declares none is refused by name, even when it
+  # holds nothing and the chunk decodes to what its first frame declares.
+  let emptyUndeclared = @[0x28'u8, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x01, 0x00,
+    0x00]  # no Single_Segment_flag, a 1 KiB window, one last raw block of 0
+  doAssert ZSTD_getFrameContentSize(unsafeAddr emptyUndeclared[0],
+    csize_t(emptyUndeclared.len)) == ZSTD_CONTENTSIZE_UNKNOWN
+  var nothing = newSeq[byte](16)
+  let held = ZSTD_decompress(addr nothing[0], csize_t(nothing.len),
+    unsafeAddr emptyUndeclared[0], csize_t(emptyUndeclared.len))
+  doAssert ZSTD_isError(held) == 0 and held == 0, "the frame holds nothing"
+  var undeclared = m
+  undeclared.add emptyUndeclared
+  let u = openStepMap(undeclared, 5).get().loadAll()
+  doAssert u.isErr and "step-map.ns: chunk 0" in u.error and
+    "declares no Frame_Content_Size" in u.error, $u
   echo "PASS a_chunk_of_more_than_one_frame_is_refused"
 
 block a_lookup_checks_its_whole_chunk:

@@ -387,6 +387,30 @@ block a_chunk_size_more_than_the_chunks_hold:
       "chunks hold: peak resident memory " & $peakResidentBytes() &
       " bytes is under " & $RssBound)
 
+block a_smaller_chunk_size_that_the_chunks_hold_reads:
+  # A chunk_size a writer chose below the 4096 records the format names,
+  # which every chunk but the last holds, reads: the check refuses records a
+  # chunk cannot hold, not a chunk_size other than the format's. Control for
+  # the refusal above.
+  for chunkSize in [1, 2, 7]:
+    var w = initMultiStreamWriter("", "step-map-bound", chunkSize).get()
+    doAssert w.registerPath("/src/bound.py").get() == 0
+    for i in 0 ..< 20:
+      doAssert w.registerStep(0, uint64(1 + i mod 5), []).isOk
+    doAssert w.close().isOk
+    let bytes = w.toBytes()
+    discard w.closeCtfs()
+    let idx = memberOf(bytes, "steps.idx")
+    var stated = 0'u32
+    for i in 0 ..< 4: stated = stated or (uint32(idx[i]) shl (8 * i))
+    check(stated == uint32(chunkSize) and idx.len > 4 + 2 * 8,
+      "chunk_size " & $chunkSize & ": steps.idx states it, over more than " &
+      "two chunks (chunk_size " & $stated & ", " & $idx.len & " bytes)")
+    let all = readsAll(bytes)
+    check(all.isOk and recordsOf(bytes) == 20 and all.get().ids.len == 20,
+      "chunk_size " & $chunkSize & ": the map reads, every one of the 20 " &
+      "steps: " & failureOf(all))
+
 check(peakResidentBytes() < RssBound, "peak resident memory over the whole " &
   "run is " & $peakResidentBytes() & " bytes, under " & $RssBound)
 
