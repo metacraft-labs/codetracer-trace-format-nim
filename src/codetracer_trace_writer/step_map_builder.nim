@@ -398,8 +398,16 @@ proc inflateChunk(r: StepMapReader, c: int,
     return ok()
   let src = unsafeAddr r.data[ch.frameStart]
   let srcLen = csize_t(ch.frameEnd - ch.frameStart)
-  raw.setLenUninit(? checkChunkFrames(src, int(srcLen),
-    "step-map.ns: chunk " & $c))  # every byte is written by the inflate
+  let size = ? checkChunkFrames(src, int(srcLen), "step-map.ns: chunk " & $c)
+  # A chunk is one frame (`internal-files.md` §"`step-map.ns`"): frames after
+  # it make the chunk decode to more than its frame declares, which a reader
+  # refuses, here from the declarations, before any buffer is sized.
+  let first = uint64(ZSTD_getFrameContentSize(src, srcLen))
+  if uint64(size) != first:
+    return err("step-map.ns: chunk " & $c & " is not one frame: its " &
+      "frames declare " & $size & " bytes together, not the " & $first &
+      " its frame header declares; refused, not decompressed")
+  raw.setLenUninit(size)  # every byte is written by the inflate
   let got = zstdDecompressShared(if raw.len > 0: addr raw[0] else: nil,
     csize_t(raw.len), src, srcLen)
   if ZSTD_isError(got) != 0:

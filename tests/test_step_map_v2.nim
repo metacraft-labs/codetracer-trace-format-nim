@@ -154,6 +154,48 @@ block readers_refuse_damaged_maps:
   doAssert rk.isErr and "table key" in rk.error, $rk
   echo "PASS readers_refuse_damaged_maps"
 
+block a_chunk_of_more_than_one_frame_is_refused:
+  # A step-map chunk is one Zstandard frame (`internal-files.md`
+  # §"`step-map.ns`"), and a reader refuses a frame that does not decode to
+  # its declared size. Two spans that hold more than the chunk's one frame,
+  # each of their frames declaring its own content and all of them far under
+  # the frame content limit: the chunk's content split over two frames,
+  # which decode to the very records the one frame holds, and the chunk's
+  # frame with a copy of it after it. Each decodes to more than its first
+  # frame declares, and is refused by name, in a whole-map load and in a
+  # lookup. Control: the map in its one frame reads.
+  proc deflate(content: openArray[byte]): seq[byte] =
+    result = newSeq[byte](int(ZSTD_compressBound(csize_t(content.len))))
+    let n = ZSTD_compress(addr result[0], csize_t(result.len),
+      unsafeAddr content[0], csize_t(content.len), 3)
+    doAssert ZSTD_isError(n) == 0
+    result.setLen(int(n))
+  var b = initStepMapBuilder()
+  for s in [0'u64, 2, 4]:
+    b.recordStep(0, 3, s)
+  let m = b.serialize()
+  doAssert rdU32(m, 6) == 1, "the map has one chunk"
+  let frame = m[46 .. ^1]
+  let content = inflate(frame)
+  let whole = openStepMap(m, 5).get().loadAll()
+  doAssert whole.isOk, "control: the map in one frame reads"
+  var split = m[0 ..< 46]
+  split.add deflate(content[0 ..< content.len div 2])
+  split.add deflate(content[content.len div 2 .. ^1])
+  var appended = m
+  appended.add frame
+  for (name, damaged, together) in [("split", split, content.len),
+      ("appended", appended, 2 * content.len)]:
+    let says = $together & " bytes together"
+    let all = openStepMap(damaged, 5).get().loadAll()
+    doAssert all.isErr and "step-map.ns: chunk 0" in all.error and
+      says in all.error, name & ": " & $all
+    var r = openStepMap(damaged, 5).get()
+    let one = r.lookup(0, 3)
+    doAssert one.isErr and "step-map.ns: chunk 0" in one.error and
+      says in one.error, name & ": " & $one
+  echo "PASS a_chunk_of_more_than_one_frame_is_refused"
+
 block a_lookup_checks_its_whole_chunk:
   # One chunk, two line records; the SECOND has a run with gap 0, which the
   # spec has a reader refuse. A lookup of the first line, before the defect,
