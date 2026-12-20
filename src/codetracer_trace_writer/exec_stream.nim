@@ -368,11 +368,7 @@ proc decodeSpecChunkRecordCount(compressed: openArray[byte],
     return countSpecChunkRecords(compressed, allowSourceReload)
   if compressed.len == 0:
     return err("step chunk has zero compressed size")
-  let frameSize = ZSTD_getFrameContentSize(
-    unsafeAddr compressed[0], csize_t(compressed.len))
-  if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
-    return err("cannot determine decompressed size for last step chunk")
-  let size = ? checkFrameContentSize(uint64(frameSize),
+  let size = ? checkChunkFrames(unsafeAddr compressed[0], compressed.len,
     "steps.dat: the last chunk")
   var raw = newSeqUninit[byte](size)  # written by the inflate
   let decompSize = zstdDecompressShared(
@@ -612,16 +608,13 @@ proc chunkSlot(r: var ExecStreamReader,
     copyMem(addr r.cache.data(slot)[0], frame, int(compressedLen))
     return r.commitChunk(slot, chunkIdx)
 
-  let frameSize = ZSTD_getFrameContentSize(frame, csize_t(compressedLen))
-  if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
-    return err("cannot determine decompressed size for chunk " & $chunkIdx)
-  if frameSize == 0:
+  let size = ? checkChunkFrames(frame, int(compressedLen),
+    "steps.dat: chunk " & $chunkIdx)
+  if size == 0:
     # The writer never emits an empty chunk, so this is a malformed stream.
     # Guard it explicitly: cache slots start empty, so taking `addr data[0]`
     # below would index past the end.
     return err("chunk " & $chunkIdx & " decompresses to zero bytes")
-  let size = ? checkFrameContentSize(uint64(frameSize),
-    "steps.dat: chunk " & $chunkIdx)
 
   let slot = r.cache.acquire()
   r.cache.prepare(slot, size)

@@ -903,11 +903,8 @@ proc decompressChunkRecords(compressed: openArray[byte]):
   if compressed.len == 0:
     return ok(newSeq[seq[byte]]())
   spanChunkDecodes += 1
-  let frameSize = ZSTD_getFrameContentSize(
-    unsafeAddr compressed[0], csize_t(compressed.len))
-  if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
-    return err("cannot determine decompressed size for span chunk")
-  let size = ? checkFrameContentSize(uint64(frameSize), "spans.dat: a chunk")
+  let size = ? checkChunkFrames(unsafeAddr compressed[0], compressed.len,
+    "spans.dat: a chunk")
   var raw = newSeq[byte](size)
   if size > 0:
     let decompSize = ZSTD_decompress(

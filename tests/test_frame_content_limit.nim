@@ -13,7 +13,10 @@
 ## reader sized its buffer from the declaration and allocated what the frame
 ## said it held. Control: each container a case damages is first read whole,
 ## unchanged. A chunk whose frame declares no content size at all, and holds
-## 96 MiB in 3 KiB, is refused the same way, before any of it is decoded.
+## 96 MiB in 3 KiB, is refused the same way, before any of it is decoded; so
+## is a chunk of several frames that declare more than the limit together,
+## and a chunk whose frame declares more than a frame of its length can hold
+## (RFC 8878 §3.1.1.2), though within the limit.
 ##
 ## **The decode sites are a two-sided set** (`DecodeSites`). The routines of
 ## `src/` that call a zstd decode primitive or read a frame's declared size
@@ -22,8 +25,9 @@
 ## a listed routine that no longer decodes fails too. A routine that inflates
 ## zstd data that is not a container's frame (a storage-query response) is
 ## listed apart, in `OtherInputSites`, with the ceiling it holds instead.
-## Each listed routine must call `checkFrameContentSize`, and each has a case
-## that drives a frame over the limit through it.
+## Each listed routine must call `checkFrameContentSize`, or `checkChunkFrames`
+## (a chunk's frames), and each has a case that drives a frame over the limit
+## through it.
 ##
 ## **A case first offers its site a frame one byte over the limit**, which a
 ## site without the check allocates harmlessly (a gibibyte, untouched or
@@ -35,7 +39,8 @@ import std/[os, osproc, strutils, sets, algorithm]
 import results
 import codetracer_trace_types
 import codetracer_ctfs/[types, container, compact, frame_limit,
-  chunked_compressed_table, seekable_zstd, live_reader, page_store]
+  chunked_compressed_table, seekable_zstd, live_reader, page_store,
+  zstd_bindings]
 import codetracer_trace_writer/[multi_stream_writer, new_trace_reader,
   call_stream, value_stream,
   step_map_builder, span_stream, compact_profile]
@@ -210,11 +215,13 @@ const
     ## are found by the same reading of the sources, and an entry that no
     ## longer decodes fails like a listed site.
   DecodePrimitives =["ZSTD_decompress", "ZSTD_getFrameContentSize",
-    "ZSTD_getDecompressedSize", "zstdDecompressShared"]
+    "ZSTD_getDecompressedSize", "ZSTD_findDecompressedSize",
+    "ZSTD_getFrameHeader", "zstdDecompressShared", "checkChunkFrames"]
     ## Prefixes, compared as Nim compares identifiers (`nimIdentKey`):
     ## `ZSTD_decompress` covers `ZSTD_decompressDCtx`,
     ## `ZSTD_decompressStream` and every other entry point of that family,
-    ## however a call spells them.
+    ## however a call spells them. `checkChunkFrames` reads what a chunk's
+    ## frames declare, through the primitives, in `frame_limit.nim`.
   RoutineKeywords = ["proc", "func", "iterator", "template", "method",
     "converter", "macro"]
 
@@ -284,7 +291,7 @@ proc isPrimitive(token: string): bool =
 proc sitesIn(rel, text: string, found, checked: var HashSet[Site]) =
   ## Add to `found` every `(rel, routine)` of `text` whose code calls a
   ## decode primitive, and to `checked` those whose code calls
-  ## `checkFrameContentSize`.
+  ## `checkFrameContentSize` or `checkChunkFrames`.
   var stack: seq[(int, string)]
   var inString = false
   for raw in text.splitLines():
@@ -307,12 +314,14 @@ proc sitesIn(rel, text: string, found, checked: var HashSet[Site]) =
     for t in tokens:
       if isPrimitive(t):
         found.incl((rel, routine))
-      if nimIdentKey(t) == nimIdentKey("checkFrameContentSize"):
+      if nimIdentKey(t) in [nimIdentKey("checkFrameContentSize"),
+          nimIdentKey("checkChunkFrames")]:
         checked.incl((rel, routine))
 
 proc decodeSitesInSources(): tuple[sites: seq[Site], checked: HashSet[Site]] =
   ## Every `(file, routine)` of `src/` whose code calls a decode primitive,
-  ## and those of them whose code calls `checkFrameContentSize`.
+  ## and those of them whose code calls `checkFrameContentSize` or
+  ## `checkChunkFrames`.
   var found: HashSet[Site]
   for path in walkDirRec(SrcDir):
     if not path.endsWith(".nim"): continue
@@ -346,6 +355,16 @@ block the_census_compares_identifiers_as_nim_does:
   check(("probe.nim", "contained") notin found,
     "a name that contains a primitive's is not a decode site")
   check(found.len == 1, "a declaration of a primitive is not a call of it")
+  var more, moreChecked: HashSet[Site]
+  sitesIn("probe.nim", "proc header(src: pointer) =\n" &
+    "  discard ZSTD_getFrameHeader(nil, src, 18)\n" &
+    "proc summed(src: pointer) =\n" &
+    "  discard ZSTD_findDecompressedSize(src, 36)\n" &
+    "  discard checkChunkFrames(src, 36, \"x\")\n", more, moreChecked)
+  check(("probe.nim", "header") in more and ("probe.nim", "summed") in more,
+    "reading a frame header, or summing frames' declarations, is a decode site")
+  check(("probe.nim", "summed") in moreChecked,
+    "checkChunkFrames is the check of a chunk's frames")
 
 block the_decode_sites_are_the_listed_ones_and_each_checks_the_limit:
   let (inSources, checked) = decodeSitesInSources()
@@ -366,7 +385,7 @@ block the_decode_sites_are_the_listed_ones_and_each_checks_the_limit:
     check(s in inSources, "listed decode site " & s.file & " " & s.routine &
       " still decodes")
     check(s in checked, s.file & " " & s.routine &
-      " calls checkFrameContentSize")
+      " calls checkFrameContentSize or checkChunkFrames")
 
 # ---------------------------------------------------------------------------
 # The cases: one per decode site, each over a real container
@@ -655,8 +674,7 @@ proc undeclaredFrame(blocks: int): seq[byte] =
 let undeclared = undeclaredFrame(768)
 
 proc declaresNoSize(refusal: string): bool =
-  "decompressed size" in refusal or "declare its size" in refusal or
-    "declare its content size" in refusal
+  "declares no Frame_Content_Size" in refusal
 
 proc refusedUndeclared(site, names: string, run: proc (): string) =
   ## `run` reads a container whose chunk is `undeclared`; its refusal must
@@ -673,7 +691,7 @@ block a_container_of_a_few_kilobytes_whose_chunk_declares_no_size:
   check(bytes.len <= FewKilobytes, "the container whose one chunk declares " &
     "no size and holds 96 MiB is a few kilobytes: " & $bytes.len & " bytes")
   refusedUndeclared("steps.dat, its last chunk (opening the step stream)",
-    "step chunk",
+    "steps.dat: the last chunk",
     proc (): string =
       var r = openNewTraceFromBytes(bytes)
       if r.isErr: return r.unsafeError
@@ -713,7 +731,7 @@ for (stream, member, names) in [("values", "values.dat", "value chunk"),
       of "calls": failureOf(t.callCount())
       else: failureOf(t.ioEventCount()))
 
-refusedUndeclared("spans.dat, a chunk (reading span 0)", "span chunk",
+refusedUndeclared("spans.dat, a chunk (reading span 0)", "spans.dat: a chunk",
   proc (): string =
     let bytes = rebuilt(base, [("spans.dat", undeclared)])
     let r = initSpanStreamReader(bytes, SmallBlocks)
@@ -731,6 +749,265 @@ refusedUndeclared("step-map.ns, a chunk (loading the whole map)",
     var r = openStepMapIn(bytes)
     if r.isErr: return r.unsafeError
     failureOf(r.get().loadAll()))
+
+# ---------------------------------------------------------------------------
+# A chunk of several frames that declare more than the limit together
+# ---------------------------------------------------------------------------
+
+# A chunk is one frame, and a reader sizes its buffer from its declaration. A
+# chunk of several frames is not one a writer makes, but what its frames
+# declare together is what one inflation of it holds: one whose frames
+# declare more than the limit together is refused by name before any buffer
+# is sized, as one frame that declares more is. Each frame below declares no
+# more than the limit on its own. The canary is two frames that declare one
+# byte over it together; the large case is 64 frames that each declare the
+# whole limit, refused at the second, where the total reaches twice it.
+
+const TwiceTheLimit = 2 * MaxFrameContentSize
+
+proc framesTogether(total: uint64): seq[byte] =
+  ## Frames that declare `total` bytes together, `OneOver` or
+  ## `TwiceTheLimit`, each within the limit on its own.
+  if total == OneOver:
+    result = frameDeclaring(MaxFrameContentSize div 2 + 1)
+    result.add frameDeclaring(MaxFrameContentSize div 2)
+  else:
+    doAssert total == TwiceTheLimit
+    for _ in 0 ..< 64: result.add frameDeclaring(MaxFrameContentSize)
+
+proc withFirstChunk(full: openArray[byte], dat, idx: string,
+    chunk: seq[byte]): seq[byte] =
+  ## `full` with the first chunk of `dat` (indexed by `idx`, a section-7
+  ## index) replaced by `chunk`, the chunks after it kept.
+  let i = memberOf(full, idx)
+  let d = memberOf(full, dat)
+  let second = int(readU64LE(i, 12))
+  var newDat = chunk
+  newDat.add d[second .. ^1]
+  var newIdx = i[0 ..< 4]
+  newIdx.putU64(0)
+  newIdx.putU64(uint64(chunk.len))
+  for c in 2 ..< (i.len - 4) div 8:
+    newIdx.putU64(readU64LE(i, 4 + 8 * c) - uint64(second) + uint64(chunk.len))
+  rebuilt(full, [(dat, newDat), (idx, newIdx)])
+
+proc stepMapWithChunk(chunk: seq[byte]): seq[byte] =
+  ## `base`'s step map with its one chunk replaced by `chunk`.
+  let m = memberOf(base, StepMapFileName)
+  doAssert readU32LE(m, 6) == 1, "the recording's step map has one chunk"
+  result = m[0 ..< StepMapHeaderSize + StepMapChunkEntrySize]
+  result.add chunk
+
+block a_container_of_a_few_kilobytes_whose_chunk_is_frames_declaring_past_the_limit:
+  let bytes = rebuilt(base, [("steps.dat", framesTogether(TwiceTheLimit))],
+    StepStreamMembers)
+  check(bytes.len <= FewKilobytes, "the container whose one chunk is 64 " &
+    "frames each declaring 1 GiB is a few kilobytes: " & $bytes.len & " bytes")
+
+proc refusedTogether(site: string, run: proc (chunk: seq[byte]): string) =
+  ## `site` driven with frames that declare more than the limit together:
+  ## one byte more, then twice it.
+  refused(site & ", frames together",
+    proc (declared: uint64): string =
+      let refusal = run(framesTogether(declared))
+      if "together" in refusal: refusal
+      else: "not refused as frames together: " & refusal,
+    large = TwiceTheLimit)
+
+# ---------------------------------------------------------------------------
+# A chunk's frame that declares more than its length can hold
+# ---------------------------------------------------------------------------
+
+# A zstd block holds at most 128 KiB, and the densest block, an RLE block,
+# spends four bytes on it (RFC 8878 §3.1.1.2): a frame of `n` bytes holds
+# less than `n * MaxContentPerFrameByte` bytes. A frame that declares more,
+# though within the limit, declares content it does not hold, and a reader
+# that sized its buffer from it, or decoded it to find out, held what the
+# declaration chose. It is refused by name, from its header, before any
+# buffer is sized. The canary is eighteen bytes that declare one byte more
+# than eighteen bytes can hold; the large case is a frame of 3086 bytes that
+# declares the limit itself and holds 96 MiB.
+
+const PastWhatEighteenBytesHold = 18 * MaxContentPerFrameByte + 1
+
+proc hollowFrame(declared: uint64, blocks: int): seq[byte] =
+  ## A zstd frame with an 8-byte `Frame_Content_Size` of `declared`, a 128 KiB
+  ## window, and `blocks` RLE blocks of 128 KiB in four bytes each: 96 MiB in
+  ## 3086 bytes at 768 blocks.
+  result = @[0x28'u8, 0xB5, 0x2F, 0xFD, 0xC0, 7'u8 shl 3]
+  for i in 0 ..< 8:
+    result.add byte((declared shr (8 * i)) and 0xff)
+  for b in 0 ..< blocks:
+    let last = if b + 1 == blocks: 1'u32 else: 0'u32
+    let header = (uint32(128 * 1024) shl 3) or (1'u32 shl 1) or last
+    result.add [byte(header and 0xff), byte((header shr 8) and 0xff),
+      byte((header shr 16) and 0xff), 0x2A'u8]
+
+let hollow = hollowFrame(MaxFrameContentSize, 768)
+
+proc namesWhatItCanHold(refusal: string, declared: uint64, len: int): bool =
+  ("declares " & $declared & " bytes of content in " & $len & " bytes") in
+    refusal and "can hold" in refusal
+
+proc refusedHollow(site, names: string, run: proc (chunk: seq[byte]): string) =
+  ## `run` reads a container whose chunk is the canary, then -- only if that
+  ## was refused by name -- `hollow`. Each refusal names the chunk with
+  ## `names`, the declaration and the frame's length.
+  let small = run(frameDeclaring(PastWhatEighteenBytesHold))
+  let smallNamed = namesWhatItCanHold(small, PastWhatEighteenBytesHold, 18) and
+    names in small
+  check(smallNamed, site & ": eighteen bytes declaring " &
+    $PastWhatEighteenBytesHold & " bytes are refused by name (got: " &
+    small & ")")
+  if not smallNamed:
+    echo "      (", site, ": the 3086-byte frame is not tried)"
+    return
+  let big = run(hollow)
+  check(namesWhatItCanHold(big, MaxFrameContentSize, hollow.len) and
+    names in big, site & ": 3086 bytes declaring " & $MaxFrameContentSize &
+    " bytes are refused by name (got: " & big & ")")
+  check(peakResidentBytes() < RssBound, site & ": peak resident memory " &
+    $peakResidentBytes() & " bytes is under " & $RssBound)
+
+block a_container_of_a_few_kilobytes_whose_chunk_declares_more_than_it_holds:
+  check(hollow.len == 3086, "the frame that declares 1 GiB and holds 96 MiB " &
+    "is 3086 bytes: " & $hollow.len)
+  let bytes = rebuilt(base, [("steps.dat", hollow)], StepStreamMembers)
+  check(bytes.len <= FewKilobytes, "the container whose one chunk is that " &
+    "frame is a few kilobytes: " & $bytes.len & " bytes")
+
+# Each chunk site, driven both ways: by frames that declare more than the
+# limit together, and by a frame that declares more than it can hold.
+proc stepsLastChunk(chunk: seq[byte]): string =
+  let bytes = rebuilt(base, [("steps.dat", chunk)], StepStreamMembers)
+  var r = openNewTraceFromBytes(bytes)
+  if r.isErr: return r.unsafeError
+  failureOf(r.get().stepCount())
+
+proc stepsChunkBeforeTheLast(chunk: seq[byte]): string =
+  let bytes = withFirstChunk(twoChunks, "steps.dat", "steps.idx", chunk)
+  var r = openNewTraceFromBytes(bytes)
+  if r.isErr: return r.unsafeError
+  var t = r.get()
+  let n = t.stepCount()
+  if n.isErr: return n.unsafeError
+  failureOf(t.step(0))
+
+proc recordStreamChunk(stream, member: string):
+    proc (chunk: seq[byte]): string =
+  result = proc (chunk: seq[byte]): string =
+    let bytes = rebuilt(base, [(member, chunk)])
+    var r = openNewTraceFromBytes(bytes)
+    if r.isErr: return r.unsafeError
+    var t = r.get()
+    case stream
+    of "values": failureOf(t.valueCount())
+    of "calls": failureOf(t.callCount())
+    else: failureOf(t.ioEventCount())
+
+proc spansChunk(chunk: seq[byte]): string =
+  let bytes = rebuilt(base, [("spans.dat", chunk)])
+  let r = initSpanStreamReader(bytes, SmallBlocks)
+  if r.isErr: return r.unsafeError
+  var spans = r.get()
+  failureOf(spans.readSpan(0))
+
+proc stepMapChunk(chunk: seq[byte]): string =
+  let bytes = rebuilt(base, [(StepMapFileName, stepMapWithChunk(chunk))])
+  var r = openStepMapIn(bytes)
+  if r.isErr: return r.unsafeError
+  failureOf(r.get().loadAll())
+
+proc tableLastChunk(chunk: seq[byte]): string =
+  let bytes = rebuilt(tableOf(3, 4), [("table.dat", chunk)])
+  failureOf(initChunkedCompressedTableReader(bytes, "table", 8, SmallBlocks))
+
+proc tableChunkBeforeTheLast(chunk: seq[byte]): string =
+  let bytes = withFirstChunk(tableOf(3, 2), "table.dat", "table.idx", chunk)
+  var r = initChunkedCompressedTableReader(bytes, "table", 8, SmallBlocks)
+  if r.isErr: return r.unsafeError
+  var t = r.get()
+  var rec: array[8, byte]
+  failureOf(t.read(0, rec))
+
+proc valuesChunkBeforeTheLast(chunk: seq[byte]): string =
+  let bytes = withFirstChunk(twoChunks, "values.dat", "values.idx", chunk)
+  var r = openNewTraceFromBytes(bytes)
+  if r.isErr: return r.unsafeError
+  failureOf(r.get().values(0))
+
+type ChunkRead = proc (chunk: seq[byte]): string {.closure.}
+
+let chunkSites: seq[(string, string, ChunkRead)] = @[
+    ("steps.dat, its last chunk (opening the step stream)",
+      "steps.dat: the last chunk", ChunkRead(stepsLastChunk)),
+    ("steps.dat, a chunk before the last (reading step 0)",
+      "steps.dat: chunk 0", ChunkRead(stepsChunkBeforeTheLast)),
+    ("values.dat, its last chunk", "value chunk 0",
+      recordStreamChunk("values", "values.dat")),
+    ("values.dat, a chunk before the last (reading step 0's values)",
+      "value chunk 0", ChunkRead(valuesChunkBeforeTheLast)),
+    ("calls.dat, its last chunk", "call chunk 0",
+      recordStreamChunk("calls", "calls.dat")),
+    ("events.dat, its last chunk", "event chunk 0",
+      recordStreamChunk("events", "events.dat")),
+    ("spans.dat, a chunk (reading span 0)", "spans.dat: a chunk",
+      ChunkRead(spansChunk)),
+    ("step-map.ns, a chunk (loading the whole map)", "step-map.ns: chunk 0",
+      ChunkRead(stepMapChunk)),
+    ("a chunked table, its last chunk (opening it)", "table.dat: chunk 0",
+      ChunkRead(tableLastChunk)),
+    ("a chunked table, a chunk before the last (reading record 0)",
+      "table.dat: chunk 0", ChunkRead(tableChunkBeforeTheLast))]
+
+# A chunk of several frames is one before the last, a step map's, or a
+# chunked table's: a reader ends the last chunk of a runtime stream, and a
+# span chunk, where its frame ends (`ctfs-container.md` §6, "Live progress"),
+# so those hold one frame whatever follows it.
+const SeveralFrames = ["steps.dat, a chunk before the last (reading step 0)",
+  "values.dat, a chunk before the last (reading step 0's values)",
+  "step-map.ns, a chunk (loading the whole map)",
+  "a chunked table, its last chunk (opening it)",
+  "a chunked table, a chunk before the last (reading record 0)"]
+
+for (site, names, run) in chunkSites:
+  if site in SeveralFrames:
+    refusedTogether(site, run)
+  refusedHollow(site, names, run)
+
+# The control: a chunk of several frames that declare less than the limit
+# together, each its own content's size, reads -- every record of it. The
+# recording's first steps.dat chunk, split over two frames.
+proc inflated(frame: openArray[byte]): seq[byte] =
+  let size = ZSTD_getFrameContentSize(unsafeAddr frame[0], csize_t(frame.len))
+  doAssert size != ZSTD_CONTENTSIZE_UNKNOWN and size != ZSTD_CONTENTSIZE_ERROR
+  result = newSeq[byte](int(size))
+  let got = ZSTD_decompress(addr result[0], csize_t(result.len),
+    unsafeAddr frame[0], csize_t(frame.len))
+  doAssert ZSTD_isError(got) == 0 and int(got) == result.len
+
+proc deflated(content: openArray[byte]): seq[byte] =
+  ## `content` as one frame that declares its size (the one-shot API's).
+  result = newSeq[byte](int(ZSTD_compressBound(csize_t(content.len))))
+  let n = ZSTD_compress(addr result[0], csize_t(result.len),
+    unsafeAddr content[0], csize_t(content.len), 3)
+  doAssert ZSTD_isError(n) == 0
+  result.setLen(int(n))
+
+block a_chunk_of_frames_under_the_limit_reads:
+  let idx = memberOf(twoChunks, "steps.idx")
+  let dat = memberOf(twoChunks, "steps.dat")
+  let content = inflated(dat[0 ..< int(readU64LE(idx, 12))])
+  let half = content.len div 2
+  var split = deflated(content[0 ..< half])
+  split.add deflated(content[half .. ^1])
+  let bytes = withFirstChunk(twoChunks, "steps.dat", "steps.idx", split)
+  check(readsWhole(bytes) == "", "a steps.dat chunk of two frames that " &
+    "declare less than the limit together reads whole: " & readsWhole(bytes))
+  var whole = openNewTraceFromBytes(twoChunks).get()
+  var r = openNewTraceFromBytes(bytes)
+  check(r.isOk and r.get().stepCount().get() == whole.stepCount().get(),
+    "...and holds every step the recording does")
 
 # ct-print, which every recorder's tests shell out to: before the limit it
 # aborted out of memory on this container, sizing a buffer for the 64 GiB.

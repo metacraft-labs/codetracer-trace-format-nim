@@ -39,6 +39,7 @@
 ## a frame declaring more is refused before any buffer is sized.
 
 import results
+import ./zstd_bindings
 
 const
   MaxFrameContentSize*: uint64 = 1'u64 shl 30
@@ -46,13 +47,28 @@ const
     ## (1 GiB). A frame that declares more is refused by name, as a resource
     ## error, before any buffer is sized from the declaration.
 
-func frameContentRefusal*(what: string, declared: uint64): string =
+  MaxContentPerFrameByte*: uint64 = (128'u64 * 1024) div 4
+    ## The most content a zstd frame holds per byte of its length: RFC 8878
+    ## §3.1.1.2 caps every block's content at `Block_Maximum_Size`, never
+    ## more than 128 KiB, and the block that spends the fewest bytes on it,
+    ## an RLE block, spends four (its three-byte header and the byte it
+    ## repeats). A frame's header holds no content, so a frame of `n` bytes
+    ## holds less than `n` times this, and a frame that declares more
+    ## declares content it does not hold.
+
+func frameNamed(at: int): string =
+  ## The frame of a chunk that starts at byte `at`, as a refusal names it.
+  if at == 0: "the frame" else: "the frame at byte " & $at
+
+func frameContentRefusal*(what: string, declared: uint64, at = 0): string =
   ## The refusal of `what`, a frame that declares `declared` bytes of content,
   ## more than `MaxFrameContentSize`. It names the frame, the declared size
   ## and the limit (`ctfs-container.md` §1c: a refusal names the value).
-  what & ": the frame declares " & $declared & " bytes of content, more " &
-    "than this reader's frame content limit of " & $MaxFrameContentSize &
-    " bytes; refused as a resource error, not decompressed"
+  ## `at` is where the frame starts in a chunk of several.
+  what & ": " & frameNamed(at) & " declares " & $declared &
+    " bytes of content, more than this reader's frame content limit of " &
+    $MaxFrameContentSize & " bytes; refused as a resource error, not " &
+    "decompressed"
 
 func checkFrameContentSize*(declared: uint64,
     what: string): Result[int, string] =
@@ -63,3 +79,74 @@ func checkFrameContentSize*(declared: uint64,
   if declared > MaxFrameContentSize:
     return err(frameContentRefusal(what, declared))
   ok(int(declared))
+
+func framesTogetherRefusal*(what: string, at: int, total: uint64): string =
+  ## The refusal of `what`, a chunk whose frames, up to the one at byte `at`,
+  ## declare `total` bytes of content together, more than
+  ## `MaxFrameContentSize`: what one inflation of the chunk would hold. It
+  ## names the frame, the total and the limit.
+  what & ": the frames up to " & frameNamed(at) & " declare " & $total &
+    " bytes of content together, more than this reader's frame content " &
+    "limit of " & $MaxFrameContentSize & " bytes; refused as a resource " &
+    "error, not decompressed"
+
+func hollowFrameRefusal*(what: string, at: int, declared: uint64,
+    len: int): string =
+  ## The refusal of `what`, a frame of `len` bytes that declares `declared`
+  ## bytes of content, more than a frame of that length can hold
+  ## (`MaxContentPerFrameByte`). It names the declaration, the length and
+  ## what the length can hold.
+  what & ": " & frameNamed(at) & " declares " & $declared &
+    " bytes of content in " & $len & " bytes, more than the " &
+    $(uint64(len) * MaxContentPerFrameByte) & " bytes a zstd frame of " &
+    $len & " bytes can hold (RFC 8878 §3.1.1.2: a block holds at most " &
+    "128 KiB, in no fewer than 4 bytes); refused, not decompressed"
+
+proc checkChunkFrames*(src: pointer, srcLen: int,
+    what: string): Result[int, string] =
+  ## The content the frames of a chunk declare together, as the length of
+  ## the buffer the chunk is inflated into -- or the refusal of `what`, by
+  ## name, read from the frame headers before any buffer is sized: a frame
+  ## whose header cannot be read; a frame that declares no
+  ## `Frame_Content_Size`; a frame, or the frames up to one, that declare
+  ## more than `MaxFrameContentSize`; a frame that declares more than a
+  ## frame of its length can hold. The limit is checked over every frame
+  ## before the lengths are, so a declaration past it is refused as that.
+  ##
+  ## `internal-files.md` §"Chunking and compression of the runtime streams":
+  ## a chunk is one frame that declares its content size, and a reader sizes
+  ## the chunk's buffer from that declaration after checking it against its
+  ## limit. A chunk of several frames is not one a writer makes; it is held
+  ## to what its frames declare together, which is what one inflation of
+  ## the chunk holds. A skippable frame declares, and holds, nothing. A
+  ## frame that cannot be measured is taken to run to the end of the chunk.
+  var at = 0
+  var total = 0'u64
+  var hollow = ""
+  while true:
+    let here = cast[pointer](cast[uint](src) + uint(at))
+    let left = csize_t(srcLen - at)
+    let declared = ZSTD_getFrameContentSize(here, left)
+    if declared == ZSTD_CONTENTSIZE_UNKNOWN:
+      return err(what & ": " & frameNamed(at) & " declares no " &
+        "Frame_Content_Size, which a chunk's frame declares and a reader " &
+        "sizes its buffer from; refused, not decompressed")
+    if declared == ZSTD_CONTENTSIZE_ERROR:
+      return err(what & ": " & frameNamed(at) & " has no zstd frame header " &
+        "this reader can read; refused, not decompressed")
+    if uint64(declared) > MaxFrameContentSize:
+      return err(frameContentRefusal(what, uint64(declared), at))
+    total += uint64(declared)
+    if total > MaxFrameContentSize:
+      return err(framesTogetherRefusal(what, at, total))
+    let measured = ZSTD_findFrameCompressedSize(here, left)
+    let len = if ZSTD_isError(measured) != 0: srcLen - at else: int(measured)
+    if hollow.len == 0 and
+        uint64(declared) > uint64(len) * MaxContentPerFrameByte:
+      hollow = hollowFrameRefusal(what, at, uint64(declared), len)
+    at += len
+    if at >= srcLen:
+      break
+  if hollow.len > 0:
+    return err(hollow)
+  ok(int(total))

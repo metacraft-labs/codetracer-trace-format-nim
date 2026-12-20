@@ -263,14 +263,10 @@ proc initChunkedCompressedTableReader*(
     if compressedLen == 0:
       return err("last chunk has zero compressed size")
 
-    let frameSize = ZSTD_getFrameContentSize(
-      unsafeAddr datData[int(lastOff)], csize_t(compressedLen))
-    if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
-      return err("cannot determine last chunk decompressed size")
     # The size counts the records the table holds, and is what reading one
     # of them inflates: a frame over the limit is refused here, at open.
-    let lastSize = ? checkFrameContentSize(uint64(frameSize),
-      baseName & ".dat: chunk " & $(numChunks - 1))
+    let lastSize = ? checkChunkFrames(unsafeAddr datData[int(lastOff)],
+      int(compressedLen), baseName & ".dat: chunk " & $(numChunks - 1))
 
     let lastChunkRecords = uint64(lastSize) div uint64(recordSize)
     totalRecords += lastChunkRecords
@@ -321,17 +317,13 @@ proc chunkSlot(r: var ChunkedCompressedTableReader,
   if compressedLen == 0:
     return err("chunk " & $chunkIdx & " has zero compressed size")
 
-  let frameSize = ZSTD_getFrameContentSize(
-    unsafeAddr r.data[int(startOff)], csize_t(compressedLen))
-  if frameSize == ZSTD_CONTENTSIZE_UNKNOWN or frameSize == ZSTD_CONTENTSIZE_ERROR:
-    return err("cannot determine decompressed size for chunk " & $chunkIdx)
-  if frameSize == 0:
+  let size = ? checkChunkFrames(unsafeAddr r.data[int(startOff)],
+    int(compressedLen), r.name & ": chunk " & $chunkIdx)
+  if size == 0:
     # The writer never emits an empty chunk, so this is a malformed file.
     # Guard it explicitly: cache slots start empty, so taking `addr data[0]`
     # below would index past the end.
     return err("chunk " & $chunkIdx & " decompresses to zero bytes")
-  let size = ? checkFrameContentSize(uint64(frameSize),
-    r.name & ": chunk " & $chunkIdx)
 
   let slot = r.cache.acquire()
   r.cache.prepare(slot, size)

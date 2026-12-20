@@ -347,6 +347,10 @@ proc stepRecordsIn(container: openArray[byte],
   ## step stream's reader keeps. A source-reload marker occupies a record, and
   ## a step id is a record's index, so markers are counted. A container with
   ## no step stream holds no records.
+  ##
+  ## The bound is what `steps.idx` says (`internal-files.md` §"`step-map.ns`"):
+  ## the chunks before the last are not decoded to count them, so a
+  ## `chunk_size` larger than they hold raises the bound with it.
   if not hasInternalFile(container, "steps.idx", maxEntries) and
       not hasInternalFile(container, "steps.dat", maxEntries):
     return ok(0'u64)
@@ -386,10 +390,7 @@ proc inflateChunk(r: StepMapReader, c: int,
     return ok()
   let src = unsafeAddr r.data[ch.frameStart]
   let srcLen = csize_t(ch.frameEnd - ch.frameStart)
-  let size = ZSTD_getFrameContentSize(src, srcLen)
-  if size == ZSTD_CONTENTSIZE_UNKNOWN or size == ZSTD_CONTENTSIZE_ERROR:
-    return err("step-map.ns: chunk " & $c & " frame does not declare its size")
-  raw.setLenUninit(? checkFrameContentSize(uint64(size),
+  raw.setLenUninit(? checkChunkFrames(src, int(srcLen),
     "step-map.ns: chunk " & $c))  # every byte is written by the inflate
   let got = zstdDecompressShared(if raw.len > 0: addr raw[0] else: nil,
     csize_t(raw.len), src, srcLen)

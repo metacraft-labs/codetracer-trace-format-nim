@@ -73,14 +73,11 @@ proc load*(c: var RecordChunk, index: int, frame: openArray[byte],
   c.reset()
   c.raw.setLen(0)
   if frame.len > 0:
-    let size = ZSTD_getFrameContentSize(unsafeAddr frame[0], csize_t(frame.len))
-    if size == ZSTD_CONTENTSIZE_UNKNOWN or size == ZSTD_CONTENTSIZE_ERROR:
-      return err("cannot determine decompressed size for " & what & " chunk")
-    let n = ? checkFrameContentSize(uint64(size),
+    let n = ? checkChunkFrames(unsafeAddr frame[0], frame.len,
       what & " chunk " & $index)
     c.raw.setLenUninit(n)  # every byte is written by the inflate
-    if size > 0:
-      let got = zstdDecompressShared(addr c.raw[0], csize_t(size),
+    if n > 0:
+      let got = zstdDecompressShared(addr c.raw[0], csize_t(n),
         unsafeAddr frame[0], csize_t(frame.len))
       if ZSTD_isError(got) != 0:
         c.raw.setLen(0)
