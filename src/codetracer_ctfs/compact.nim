@@ -272,7 +272,8 @@ proc appendFrameContent*(frame: openArray[byte], what: string,
     output: var seq[byte]): Result[void, string] =
   ## Append the content of the one zstd frame `frame` to `output`. The frame
   ## must declare its content size, as every frame this format writes does,
-  ## and declare no more than `MaxFrameContentSize` (`frame_limit.nim`).
+  ## and declare no more than `MaxFrameContentSize` (`frame_limit.nim`), nor
+  ## more than a frame of its length can hold.
   if frame.len == 0:
     return err(what & ": an empty frame")
   let declared = ZSTD_getFrameContentSize(unsafeAddr frame[0],
@@ -280,7 +281,7 @@ proc appendFrameContent*(frame: openArray[byte], what: string,
   if declared == ZSTD_CONTENTSIZE_UNKNOWN or
       declared == ZSTD_CONTENTSIZE_ERROR:
     return err(what & ": the frame does not declare its content size")
-  let size = ? checkFrameContentSize(uint64(declared), what)
+  let size = ? checkFrameContentSize(uint64(declared), what, frame.len)
   let start = output.len
   output.setLenUninit(start + size)
   if size > 0:

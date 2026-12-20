@@ -333,7 +333,7 @@ proc decompressZstdFrame(raw: openArray[byte]): Result[seq[byte], string] =
       if dstSize < 4096: dstSize = 4096
     else:
       dstSize = ? checkFrameContentSize(uint64(cs),
-        "zstd: the frame at offset " & $pos)
+        "zstd: the frame at offset " & $pos, int(frameSize))
     var dst = newSeq[byte](dstSize)
     if dstSize > 0:
       let n = ZSTD_decompress(addr dst[0], csize_t(dstSize),

@@ -536,7 +536,7 @@ proc decompressFrame*(dec: SeekableZstdDecoder, frameIndex: int): Result[seq[byt
   let compOffset = int(dec.frameOffsets[frameIndex])
   let compSize = int(entry.compressedSize)
   let decompSize = ? checkFrameContentSize(uint64(entry.decompressedSize),
-    "seekable zstd: frame " & $frameIndex)
+    "seekable zstd: frame " & $frameIndex, compSize)
 
   if decompSize == 0:
     return ok(newSeq[byte](0))
@@ -580,7 +580,7 @@ proc decompressAllInto*(dec: SeekableZstdDecoder, output: ptr byte, outputLen: i
     let compOffset = int(dec.frameOffsets[i])
     let compSize = int(entry.compressedSize)
     let decompSize = ? checkFrameContentSize(uint64(entry.decompressedSize),
-      "seekable zstd: frame " & $i)
+      "seekable zstd: frame " & $i, compSize)
 
     if decompSize == 0:
       continue
@@ -616,7 +616,8 @@ proc decompressAll*(dec: SeekableZstdDecoder): Result[seq[byte], string] =
   for i in 0 ..< numFrames:
     discard ? checkFrameContentSize(
       uint64(dec.seekTable.entries[i].decompressedSize),
-      "seekable zstd: frame " & $i)
+      "seekable zstd: frame " & $i,
+      int(dec.seekTable.entries[i].compressedSize))
 
   var output: seq[byte]
   for i in 0 ..< numFrames:

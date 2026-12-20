@@ -335,7 +335,7 @@ proc frameBytes(ps: var PageStoreReader, r: var LiveReader,
       uint64(declared) != want:
     return err("cppages.hzd: frame " & $i & " declares " & $uint64(declared) &
       " bytes, and its cppages.hzi step is " & $want)
-  let size = ? checkFrameContentSize(want, "cppages.hzd: frame " & $i)
+  let size = ? checkFrameContentSize(want, "cppages.hzd: frame " & $i, z.len)
   var outp = newSeq[byte](size)
   let n = ZSTD_decompress(addr outp[0], csize_t(want), addr z[0], csize_t(z.len))
   if ZSTD_isError(n) != 0 or uint64(n) != want:

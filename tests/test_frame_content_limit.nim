@@ -521,22 +521,24 @@ refused("step-map.ns, a chunk (looking one line up)",
 
 # compact.appendFrameContent: the body of a container stored under the
 # whole-file zstd scheme, which every reader reconstructs before it reads.
-refused("a whole-file zstd body (opening the container)",
-  proc (declared: uint64): string =
-    let (profile, compactImage, _) = selectProfile(base, 1'u64 shl 20).get()
-    doAssert profile == cpCompact, "the recording converts to compact"
-    var stored = storeImage(compactImage, wfcZstd).get()
-    doAssert openNewTraceFromBytes(stored).isOk,
-      "the container under whole-file zstd reads"
-    stored.setLen(V6HeaderSize)
-    stored.add frameDeclaring(declared)
-    failureOf(openNewTraceFromBytes(stored)))
+proc wholeFileBody(declared: uint64): string =
+  let (profile, compactImage, _) = selectProfile(base, 1'u64 shl 20).get()
+  doAssert profile == cpCompact, "the recording converts to compact"
+  var stored = storeImage(compactImage, wfcZstd).get()
+  doAssert openNewTraceFromBytes(stored).isOk,
+    "the container under whole-file zstd reads"
+  stored.setLen(V6HeaderSize)
+  stored.add frameDeclaring(declared)
+  failureOf(openNewTraceFromBytes(stored))
+
+refused("a whole-file zstd body (opening the container)", wholeFileBody)
 
 # compact.appendFrameContent again: converting a full container to compact.
-refused("steps.dat, converting the container to compact",
-  proc (declared: uint64): string =
-    let bytes = rebuilt(base, [("steps.dat", frameDeclaring(declared))])
-    failureOf(compactMembersOf(bytes)))
+proc convertedToCompact(declared: uint64): string =
+  let bytes = rebuilt(base, [("steps.dat", frameDeclaring(declared))])
+  failureOf(compactMembersOf(bytes))
+
+refused("steps.dat, converting the container to compact", convertedToCompact)
 
 # chunked_compressed_table: the reader of a table of fixed-size records.
 proc tableOf(records: int, chunkSize: uint32): seq[byte] =
@@ -577,29 +579,30 @@ refused("a chunked table, a chunk before the last (reading record 0)",
 
 # page_store.frameBytes: a frame of the page store's heap, whose size the
 # heap index declares too.
-refused("cppages.hzd, a frame (reading page 0)",
-  proc (declared: uint64): string =
-    var c = createCtfs(maxRootEntries = 0)
-    var ps = createPageStore(c).get()
-    var digest: PageDigest
-    digest[15] = 1
-    var page = newSeq[byte](4096)
-    page[0] = 7
-    doAssert ps.storePage(digest, page).get().isNew
-    doAssert ps.seal(c).isOk
-    let store = c.toBytes()
-    let hzi = memberOf(store, PageStoreHzi)
-    var newHzi = hzi[0 ..< HziHeaderSize]
-    newHzi.putU64(0)
-    newHzi.putU64(declared)
-    var image = new seq[byte]
-    image[] = rebuilt(store, [(PageStoreHzd, frameDeclaring(declared)),
-      (PageStoreHzi, newHzi)])
-    var rd = openImageReader(image)
-    if rd.isErr: return rd.unsafeError
-    var r = rd.get()
-    var reader = openPageStoreReader(r)
-    failureOf(reader.pageBytes(r, 0)))
+proc pageStoreFrame(declared: uint64): string =
+  var c = createCtfs(maxRootEntries = 0)
+  var ps = createPageStore(c).get()
+  var digest: PageDigest
+  digest[15] = 1
+  var page = newSeq[byte](4096)
+  page[0] = 7
+  doAssert ps.storePage(digest, page).get().isNew
+  doAssert ps.seal(c).isOk
+  let store = c.toBytes()
+  let hzi = memberOf(store, PageStoreHzi)
+  var newHzi = hzi[0 ..< HziHeaderSize]
+  newHzi.putU64(0)
+  newHzi.putU64(declared)
+  var image = new seq[byte]
+  image[] = rebuilt(store, [(PageStoreHzd, frameDeclaring(declared)),
+    (PageStoreHzi, newHzi)])
+  var rd = openImageReader(image)
+  if rd.isErr: return rd.unsafeError
+  var r = rd.get()
+  var reader = openPageStoreReader(r)
+  failureOf(reader.pageBytes(r, 0))
+
+refused("cppages.hzd, a frame (reading page 0)", pageStoreFrame)
 
 # seekable_zstd: a frame whose seek-table entry declares its size. The entry
 # is a u32, so the large arm declares 4 GiB - 1 rather than 64 GiB.
@@ -615,39 +618,88 @@ proc seekableDeclaring(declared: uint64): seq[byte] =
   for i in 0 ..< 4:
     result[at + i] = byte((uint32(declared) shr (8 * i)) and 0xff)
 
-refused("a seekable-zstd frame (decompressFrame)",
-  proc (declared: uint64): string =
-    let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
-    if dec.isErr: return dec.unsafeError
-    failureOf(dec.get().decompressFrame(0)),
-  large = uint64(high(uint32)))
+proc seekableFrame(declared: uint64): string =
+  let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
+  if dec.isErr: return dec.unsafeError
+  failureOf(dec.get().decompressFrame(0))
 
-refused("a seekable-zstd frame (decompressAll)",
-  proc (declared: uint64): string =
-    let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
-    if dec.isErr: return dec.unsafeError
-    failureOf(dec.get().decompressAll()),
-  large = uint64(high(uint32)))
+proc seekableAll(declared: uint64): string =
+  let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
+  if dec.isErr: return dec.unsafeError
+  failureOf(dec.get().decompressAll())
 
+proc seekableAllInto(declared: uint64): string =
+  let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
+  if dec.isErr: return dec.unsafeError
+  # The buffer is a few bytes; the length claims what the table declares,
+  # so nothing but the checks stands between the frame and the write.
+  var buf: array[16, byte]
+  failureOf(dec.get().decompressAllInto(addr buf[0], int(declared)))
+
+refused("a seekable-zstd frame (decompressFrame)", seekableFrame,
+  large = uint64(high(uint32)))
+refused("a seekable-zstd frame (decompressAll)", seekableAll,
+  large = uint64(high(uint32)))
 refused("a seekable-zstd frame (decompressAllInto a caller's buffer)",
-  proc (declared: uint64): string =
-    let dec = initSeekableZstdDecoder(seekableDeclaring(declared))
-    if dec.isErr: return dec.unsafeError
-    # The buffer is a few bytes; the length claims what the table declares,
-    # so nothing but the limit stands between the frame and the write.
-    var buf: array[16, byte]
-    failureOf(dec.get().decompressAllInto(addr buf[0], int(declared))),
-  large = uint64(high(uint32)))
+  seekableAllInto, large = uint64(high(uint32)))
 
 # native_decoder.decompressZstdFrame: an MCR thread stream's frame.
-refused("an MCR thread stream's frame (decoding the bundle)",
-  proc (declared: uint64): string =
-    var c = createCtfs()
-    var meta = c.addFile("meta.dat").get()
-    doAssert c.writeToFile(meta, memberOf(base, "meta.dat")).isOk
-    var stream = c.addFile("t00000000000").get()
-    doAssert c.writeToFile(stream, frameDeclaring(declared)).isOk
-    failureOf(decodeNativeDocument(c.toBytes(), NativeOpts())))
+proc mcrThreadFrame(declared: uint64): string =
+  var c = createCtfs()
+  var meta = c.addFile("meta.dat").get()
+  doAssert c.writeToFile(meta, memberOf(base, "meta.dat")).isOk
+  var stream = c.addFile("t00000000000").get()
+  doAssert c.writeToFile(stream, frameDeclaring(declared)).isOk
+  failureOf(decodeNativeDocument(c.toBytes(), NativeOpts()))
+
+refused("an MCR thread stream's frame (decoding the bundle)", mcrThreadFrame)
+
+# ---------------------------------------------------------------------------
+# A frame outside a chunk that declares more than its length can hold
+# ---------------------------------------------------------------------------
+
+# A site that inflates one frame that is not a runtime stream's chunk holds
+# it to its length as well: a frame of `n` bytes holds less than
+# `n * MaxContentPerFrameByte` bytes (RFC 8878 §3.1.1.2), and a site that
+# sized its buffer from a larger declaration within the limit allocated, and
+# zeroed, what the declaration chose -- 256 MiB from one 18-byte frame in an
+# MCR thread stream. The canary declares 4 MiB, which a site without the
+# check allocates harmlessly; only once it is refused by name is the site
+# given a frame that declares the limit itself.
+proc refusedOutOfProportion(site: string,
+    run: proc (declared: uint64): string) =
+  const Canary = 4'u64 shl 20
+  proc named(refusal: string, declared: uint64): bool =
+    ("declares " & $declared & " bytes of content in ") in refusal and
+      "can hold" in refusal
+  let small = run(Canary)
+  check(named(small, Canary), site & ": a frame declaring " & $Canary &
+    " bytes, more than its length holds, is refused by name (got: " & small &
+    ")")
+  if not named(small, Canary):
+    echo "      (", site, ": the frame declaring the limit is not tried)"
+    return
+  let big = run(MaxFrameContentSize)
+  check(named(big, MaxFrameContentSize), site & ": a frame declaring " &
+    $MaxFrameContentSize & " bytes, the limit, is refused by name (got: " &
+    big & ")")
+  check(peakResidentBytes() < RssBound, site & ": peak resident memory " &
+    $peakResidentBytes() & " bytes is under " & $RssBound)
+
+refusedOutOfProportion("a whole-file zstd body (opening the container)",
+  wholeFileBody)
+refusedOutOfProportion("steps.dat, converting the container to compact",
+  convertedToCompact)
+refusedOutOfProportion("cppages.hzd, a frame (reading page 0)",
+  pageStoreFrame)
+refusedOutOfProportion("a seekable-zstd frame (decompressFrame)",
+  seekableFrame)
+refusedOutOfProportion("a seekable-zstd frame (decompressAll)", seekableAll)
+refusedOutOfProportion(
+  "a seekable-zstd frame (decompressAllInto a caller's buffer)",
+  seekableAllInto)
+refusedOutOfProportion("an MCR thread stream's frame (decoding the bundle)",
+  mcrThreadFrame)
 
 # ---------------------------------------------------------------------------
 # A chunk's frame that declares no content size
@@ -761,8 +813,10 @@ refusedUndeclared("step-map.ns, a chunk (loading the whole map)",
 # declare more than the limit together is refused by name before any buffer
 # is sized, as one frame that declares more is. Each frame below declares no
 # more than the limit on its own. The canary is two frames that declare one
-# byte over it together; the large case is 64 frames that each declare the
-# whole limit, refused at the second, where the total reaches twice it.
+# byte over it together, the first of them one byte, so a reader that sized
+# the chunk from its first frame alone allocates one byte; the large case is
+# 64 frames that each declare the whole limit, refused at the second, where
+# the total reaches twice it.
 
 const TwiceTheLimit = 2 * MaxFrameContentSize
 
@@ -770,8 +824,8 @@ proc framesTogether(total: uint64): seq[byte] =
   ## Frames that declare `total` bytes together, `OneOver` or
   ## `TwiceTheLimit`, each within the limit on its own.
   if total == OneOver:
-    result = frameDeclaring(MaxFrameContentSize div 2 + 1)
-    result.add frameDeclaring(MaxFrameContentSize div 2)
+    result = frameDeclaring(1)
+    result.add frameDeclaring(MaxFrameContentSize)
   else:
     doAssert total == TwiceTheLimit
     for _ in 0 ..< 64: result.add frameDeclaring(MaxFrameContentSize)
@@ -976,8 +1030,9 @@ let chunkSites: seq[(string, string, ChunkRead)] = @[
 
 # A chunk of several frames is one before the last, a step map's, or a
 # chunked table's: a reader ends the last chunk of a runtime stream, and a
-# span chunk, where its frame ends (`ctfs-container.md` §6, "Live progress"),
-# so those hold one frame whatever follows it.
+# span chunk, where its frame ends (`ctfs-container.md` §7, "Derived
+# Information": the last chunk ends at the end of its own frame while the
+# stream may grow), so those hold one frame whatever follows it.
 const SeveralFrames = ["steps.dat, a chunk before the last (reading step 0)",
   "steps.dat, a chunk before the last (opening the step map)",
   "values.dat, a chunk before the last (reading step 0's values)",

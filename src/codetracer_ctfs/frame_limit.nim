@@ -80,6 +80,20 @@ func checkFrameContentSize*(declared: uint64,
     return err(frameContentRefusal(what, declared))
   ok(int(declared))
 
+func hollowFrameRefusal*(what: string, at: int, declared: uint64,
+    len: int): string
+
+func checkFrameContentSize*(declared: uint64, what: string,
+    len: int): Result[int, string] =
+  ## As above, for a frame of `len` bytes: also refused, by name, when it
+  ## declares more than a frame of that length can hold
+  ## (`MaxContentPerFrameByte`), content it does not hold. The limit is
+  ## checked first, so a declaration past it is refused as that.
+  let size = ? checkFrameContentSize(declared, what)
+  if declared > uint64(max(len, 0)) * MaxContentPerFrameByte:
+    return err(hollowFrameRefusal(what, 0, declared, len))
+  ok(size)
+
 func framesTogetherRefusal*(what: string, at: int, total: uint64): string =
   ## The refusal of `what`, a chunk whose frames, up to the one at byte `at`,
   ## declare `total` bytes of content together, more than
