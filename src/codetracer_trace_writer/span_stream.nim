@@ -903,8 +903,19 @@ proc decompressChunkRecords(compressed: openArray[byte]):
   if compressed.len == 0:
     return ok(newSeq[seq[byte]]())
   spanChunkDecodes += 1
-  let size = ? checkChunkFrames(unsafeAddr compressed[0], compressed.len,
+  let checked = checkChunkFrames(unsafeAddr compressed[0], compressed.len,
     "spans.dat: a chunk")
+  if checked.isErr:
+    # A chunk whose frame declares no content size keeps the words both
+    # readers have refused it with, which the conformance suite holds them
+    # to, ahead of the refusal that names it.
+    let first = ZSTD_getFrameContentSize(unsafeAddr compressed[0],
+      csize_t(compressed.len))
+    if first == ZSTD_CONTENTSIZE_UNKNOWN or first == ZSTD_CONTENTSIZE_ERROR:
+      return err("cannot determine decompressed size for span chunk: " &
+        checked.error)
+    return err(checked.error)
+  let size = checked.get()
   var raw = newSeq[byte](size)
   if size > 0:
     let decompSize = ZSTD_decompress(
