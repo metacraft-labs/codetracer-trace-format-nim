@@ -197,6 +197,7 @@ const
     ("codetracer_ctfs/seekable_zstd.nim", "decompressAll"),
     ("codetracer_trace_writer/exec_stream.nim", "decodeSpecChunkRecordCount"),
     ("codetracer_trace_writer/exec_stream.nim", "chunkSlot"),
+    ("codetracer_trace_writer/exec_stream.nim", "checkChunkSize"),
     ("codetracer_trace_writer/record_chunk.nim", "load"),
     ("codetracer_trace_writer/span_stream.nim", "decompressChunkRecords"),
     ("codetracer_trace_writer/step_map_builder.nim", "inflateChunk"),
@@ -893,6 +894,17 @@ proc stepsChunkBeforeTheLast(chunk: seq[byte]): string =
   if n.isErr: return n.unsafeError
   failureOf(t.step(0))
 
+proc stepsChunkUnderTheStepMap(chunk: seq[byte]): string =
+  ## A chunk before the last, whose frames a step map's bound reads, without
+  ## decoding them, to check `steps.idx`'s `chunk_size` against.
+  failureOf(openStepMapIn(
+    withFirstChunk(twoChunks, "steps.dat", "steps.idx", chunk)))
+
+# exec_stream.checkChunkSize: that chunk, read for the step map's bound.
+refused("steps.dat, a chunk before the last (opening the step map)",
+  proc (declared: uint64): string =
+    stepsChunkUnderTheStepMap(frameDeclaring(declared)))
+
 proc recordStreamChunk(stream, member: string):
     proc (chunk: seq[byte]): string =
   result = proc (chunk: seq[byte]): string =
@@ -943,6 +955,8 @@ let chunkSites: seq[(string, string, ChunkRead)] = @[
       "steps.dat: the last chunk", ChunkRead(stepsLastChunk)),
     ("steps.dat, a chunk before the last (reading step 0)",
       "steps.dat: chunk 0", ChunkRead(stepsChunkBeforeTheLast)),
+    ("steps.dat, a chunk before the last (opening the step map)",
+      "steps.dat: chunk 0", ChunkRead(stepsChunkUnderTheStepMap)),
     ("values.dat, its last chunk", "value chunk 0",
       recordStreamChunk("values", "values.dat")),
     ("values.dat, a chunk before the last (reading step 0's values)",
@@ -965,6 +979,7 @@ let chunkSites: seq[(string, string, ChunkRead)] = @[
 # span chunk, where its frame ends (`ctfs-container.md` §6, "Live progress"),
 # so those hold one frame whatever follows it.
 const SeveralFrames = ["steps.dat, a chunk before the last (reading step 0)",
+  "steps.dat, a chunk before the last (opening the step map)",
   "values.dat, a chunk before the last (reading step 0's values)",
   "step-map.ns, a chunk (loading the whole map)",
   "a chunked table, its last chunk (opening it)",

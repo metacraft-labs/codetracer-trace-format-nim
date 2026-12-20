@@ -349,16 +349,24 @@ proc stepRecordsIn(container: openArray[byte],
   ## no step stream holds no records.
   ##
   ## The bound is what `steps.idx` says (`internal-files.md` §"`step-map.ns`"):
-  ## the chunks before the last are not decoded to count them, so a
-  ## `chunk_size` larger than they hold raises the bound with it.
+  ## the chunks before the last are not decoded to count them, so their
+  ## `chunk_size` is first checked against what each of them can hold
+  ## (`checkChunkSize`). That check bounds it by their content, not by their
+  ## records: a chunk whose content is more bytes than it holds records
+  ## passes it.
   if not hasInternalFile(container, "steps.idx", maxEntries) and
       not hasInternalFile(container, "steps.dat", maxEntries):
     return ok(0'u64)
-  let exec = initExecStreamReader(container, int(blockSize), int(maxEntries),
+  var exec = initExecStreamReader(container, int(blockSize), int(maxEntries),
     allowSourceReload = true)
   if exec.isErr:
     return err(StepMapFileName & ": its step ids are bounded by the records " &
       "of steps.dat, which does not read: " & exec.unsafeError)
+  let checked = exec.get().checkChunkSize()
+  if checked.isErr:
+    return err(StepMapFileName & ": its step ids are bounded by the records " &
+      "of steps.dat, whose chunk_size is checked against its chunks first: " &
+      checked.unsafeError)
   ok(exec.get().totalEvents())
 
 proc openStepMapIn*(container: openArray[byte]): Result[StepMapReader, string] =

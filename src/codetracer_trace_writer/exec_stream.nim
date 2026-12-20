@@ -529,6 +529,43 @@ proc refresh*(r: var ExecStreamReader, image: ContainerImage,
 
 proc totalEvents*(r: ExecStreamReader): uint64 = r.totalEventsVal
 
+proc checkChunkSize*(r: var ExecStreamReader): Result[void, string] =
+  ## Refuse, by name, a `chunk_size` that is more records than a chunk before
+  ## the last holds: what a reader that takes `totalEvents` as a bound checks
+  ## first.
+  ##
+  ## Every chunk but the last holds exactly `chunk_size` records
+  ## (`internal-files.md` §"Chunking and compression of the runtime
+  ## streams"), and every record is at least its one tag byte, so such a
+  ## chunk's content is at least `chunk_size` bytes: what its frames declare,
+  ## or a stored chunk's length. `totalEvents` takes `chunk_size` records for
+  ## each of those chunks without decoding them, so a larger `chunk_size`
+  ## raises it past the records steps.dat holds. Each of those chunks is
+  ## read, not decoded: its frames are held to the checks a decode makes of
+  ## their headers (`checkChunkFrames`). This bounds `chunk_size` by the
+  ## content; it does not count the records in it.
+  for c in 0 ..< max(r.offsets.len - 1, 0):
+    let startOff = r.offsets[c]
+    let endOff = r.offsets[c + 1]
+    if startOff > endOff or endOff > uint64(r.data.len):
+      return err("steps.dat: chunk " & $c & " offsets out of range")
+    let len = int(endOff - startOff)
+    var held = "it holds "
+    var content = uint64(len)
+    if not r.stored:
+      held = "its frames declare "
+      content = 0
+      if len > 0:
+        r.data.ensureLoaded(int(startOff), len)
+        let frame = r.data.span(int(startOff), len, r.frameScratch)
+        content = uint64(? checkChunkFrames(frame, len,
+          "steps.dat: chunk " & $c))
+    if uint64(r.chunkSize) > content:
+      return err("steps.idx: chunk_size " & $r.chunkSize &
+        " is more records than chunk " & $c & " of steps.dat holds: " & held &
+        $content & " bytes of content, and a record is at least one byte")
+  ok()
+
 proc chunkDecompressions*(r: ExecStreamReader): uint64 = r.chunkDecompressions
   ## Distinct Zstd chunk inflations performed so far (bounded-decompression
   ## probe; see the ``chunkDecompressions`` field).

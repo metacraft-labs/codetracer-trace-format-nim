@@ -25,6 +25,16 @@
 ## including a recording whose step ids skip the records that are not steps
 ## (a thread switch, a source-reload marker), and the maps that reach exactly
 ## the last record are read.
+##
+## The bound counts every chunk of `steps.dat` but the last at `steps.idx`'s
+## `chunk_size` records, without decoding them, so the reader first checks
+## `chunk_size` against what those chunks can hold: every such chunk holds
+## exactly `chunk_size` records (`internal-files.md` §"Chunking and
+## compression of the runtime streams") and a record is at least one byte. A
+## `chunk_size` past a chunk's content is refused by name before the bound is
+## trusted: one million first, harmless to a reader that accepts it, and only
+## then the largest a `u32` holds, behind a map whose run of 2^32 ids that
+## bound would admit.
 
 import std/strutils
 import results
@@ -103,6 +113,18 @@ proc rebuilt(full: openArray[byte],
     var f = c.addFile(m.name).get()
     doAssert c.writeToFile(f, payload).isOk
   c.toBytes()
+
+proc memberOf(full: openArray[byte], name: string): seq[byte] =
+  for m in collectFullProfileMembers(full).get():
+    if m.name == name:
+      return m.payload
+  doAssert false, "the recording has no " & name
+
+proc withChunkSize(idx: seq[byte], chunkSize: uint32): seq[byte] =
+  ## `idx`, a `steps.idx`, with `chunkSize` in place of its own.
+  result = idx
+  for i in 0 ..< 4:
+    result[i] = byte((chunkSize shr (8 * i)) and 0xff)
 
 proc recordsOf(container: openArray[byte]): uint64 =
   ## The records of `steps.dat`, read by the step stream's own reader: the
@@ -327,6 +349,43 @@ refused("a step_count past the records (a compact container, whole-file zstd)",
   proc (refusal: string, k: uint64): bool =
     "step_count " & $k in refusal and
       "beyond the " & $records & " records" in refusal)
+
+# `steps.idx`'s `chunk_size` past what a chunk before the last can hold.
+block a_chunk_size_more_than_the_chunks_hold:
+  let twoChunks = recording(4100)
+  let idx = memberOf(twoChunks, "steps.idx")
+  check(idx.len == 4 + 2 * 8 and readsAll(rebuilt(twoChunks)).isOk,
+    "control: the 4,100-step recording's steps.dat is two chunks, and its " &
+    "map reads: " & failureOf(readsAll(rebuilt(twoChunks))))
+  proc says(chunkSize: uint64): string =
+    "chunk_size " & $chunkSize & " is more records than chunk 0 of steps.dat holds"
+  let canary = rebuilt(twoChunks, [("steps.idx", withChunkSize(idx, 1_000_000))])
+  let small = failureOf(readsAll(canary))
+  check(says(1_000_000) in small, "a chunk_size of one million is refused " &
+    "by name (got: " & small & ")")
+  # The compact profile stores the chunks as their content: the same bound.
+  let converted = selectProfile(canary, 1'u64 shl 20)
+  check(converted.isOk, "the recording with that chunk_size converts to " &
+    "compact: " & failureOf(converted))
+  if converted.isOk:
+    let compactRefusal = failureOf(readsAll(converted.get()[1]))
+    check(says(1_000_000) in compactRefusal and "it holds" in compactRefusal,
+      "in a compact container too, naming the chunk's stored content (got: " &
+      compactRefusal & ")")
+  if says(1_000_000) notin small:
+    echo "      (the chunk_size of ", high(uint32), " is not tried)"
+  else:
+    let huge = 1'u64 shl 32
+    let bomb = rebuilt(twoChunks, [("steps.idx", withChunkSize(idx,
+      high(uint32))), ("step-map.ns", mapOf(3, [(1'u64, huge)], huge))])
+    check(bomb.len <= FewKilobytes, "the container whose chunk_size is " &
+      $high(uint32) & " is a few kilobytes: " & $bomb.len & " bytes")
+    let big = failureOf(readsAll(bomb))
+    check(says(uint64(high(uint32))) in big, "a chunk_size of " &
+      $high(uint32) & " is refused by name (got: " & big & ")")
+    check(peakResidentBytes() < RssBound, "a chunk_size past what the " &
+      "chunks hold: peak resident memory " & $peakResidentBytes() &
+      " bytes is under " & $RssBound)
 
 check(peakResidentBytes() < RssBound, "peak resident memory over the whole " &
   "run is " & $peakResidentBytes() & " bytes, under " & $RssBound)
