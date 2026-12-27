@@ -46,6 +46,8 @@ jobs:
     # promotion branches stay without direct CI; promotion PRs still run.
     if: (github.event_name != 'workflow_dispatch' || (github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-'))) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -152,49 +154,17 @@ jobs:
         shell: bash
         run: bash ci/capture-checkout-git-templates.sh "$RUNNER_TEMP/trace-checkout-git-templates"
 
-      # Mint a GitHub App installation token via the CI Token Provider app
-      # for the Nix steps, the constructor binding and setup-dev-env. The
-      # token names the job's one sibling (.github/sibling-repos) and can
-      # only read it; everything else the job reads is public.
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-          repositories: |
-            codetracer-trace-format-spec
-          permission-contents: read
-
       - name: Install Nix for the declared platform shell
         if: runner.os != 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
         with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Bind committed constructor before owning shell entry
         if: runner.os != 'Windows'
         env:
-          GH_TOKEN: ${{ steps.ci_token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/bind-unix-constructor.sh
-
-      # The installation token minted above expires an hour after the mint,
-      # and the constructor build above can take longer than that: linux-x64
-      # job 140610219947 minted it at 20:58:43, the build ran until 22:20, and
-      # the next step's `nix build .#ci-checkout-git` then failed with
-      # `HTTP error 401 ... Bad credentials`. The job credential broker that
-      # keeps it fresh starts only in setup-dev-env, below. Re-mint it and
-      # rewrite the job's Git and Nix credential files (setup-nix's
-      # MCL_JOB_CREDENTIALS_DIR) before the steps that fetch with it; the
-      # broker owns those files once it starts.
-      - name: Refresh build authentication after the constructor build
-        if: runner.os != 'Windows'
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Reconcile authenticated inactive checkout templates
         if: matrix.os == 'linux'
@@ -312,17 +282,9 @@ jobs:
           # with the companion revisions that pinned revision locks.
           # .github/scripts/bind-unix-constructor.sh binds the same pin; the
           # identity step below requires the two to agree.
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          # The ci_token installation token expires an hour after it is
-          # minted. On a loaded host this step alone has outlasted it: run
-          # 44882837197 (PR #22, linux-x64) minted it at 08:12, spent 104 min
-          # here, and its `repro exec` nixpkgs fetch then failed with
-          # `HTTP error 401`, 107 min after the mint. With the App credentials setup-dev-env starts
-          # its job credential broker, which re-mints the token and rewrites
-          # the Nix credential files setup-nix installed, before expiry.
-          # Non-Windows only; the broker does not run on Windows.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # Every repository this job reads is public, so the job's own token,
+          # which lasts as long as the job, is all it needs.
+          gh-token: ${{ github.token }}
 
       - name: Require a reviewed Windows SDK binding for the installed engine
         # The Windows SDK bindings were reviewed against one Reprobuild SDK

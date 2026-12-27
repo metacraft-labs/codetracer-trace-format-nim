@@ -20,4 +20,8 @@ permissions:
 jobs:
   conformance:
     uses: metacraft-labs/codetracer-trace-format-conformance/.github/workflows/conformance.yml@agents
-    secrets: inherit
+    # The cache tokens the reusable workflow declares. A pull request passes the
+    # pull-only one and never ATTIC_TOKEN.
+    secrets:
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      ATTIC_TOKEN: ${{ github.event_name != 'pull_request' && secrets.ATTIC_TOKEN || '' }}
