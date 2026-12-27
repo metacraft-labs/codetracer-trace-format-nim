@@ -33,7 +33,7 @@ jobs:
   reprobuild:
     # Manual full-suite qualification uses feature refs. Agent landing and
     # promotion branches stay without direct CI; promotion PRs still run.
-    if: github.event_name != 'workflow_dispatch' || (github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-'))
+    if: (github.event_name != 'workflow_dispatch' || (github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-'))) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false

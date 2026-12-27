@@ -92,6 +92,7 @@ env:
 
 jobs:
   resolve:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Resolve the codetracer revision
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
@@ -109,6 +110,7 @@ jobs:
         run: bash ci/downstream/codetracer-revision.sh "${INPUT_REV}" >>"${GITHUB_OUTPUT}"
 
   consumers:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: codetracer readers and Nim-writer recorders
     needs: resolve
     runs-on: [self-hosted, linux, x64] # CIP-5 nix job
