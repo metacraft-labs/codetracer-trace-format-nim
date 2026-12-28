@@ -193,12 +193,13 @@ when defined(nimPreviewSlimSystem):
 ##    next, not-yet-sealed chunk, and feeding those trailing bytes to
 ##    `ZSTD_decompress` is an error.
 
-import std/[algorithm, sets, tables, unicode]
+import std/[algorithm, sets, tables]
 import results
 import ../codetracer_ctfs/types
 import ../codetracer_ctfs/container
 import ../codetracer_ctfs/streaming
 import ../codetracer_ctfs/zstd_bindings
+import ./utf8_bytes
 import ./varint
 
 export results
@@ -351,9 +352,15 @@ proc hexByte(b: uint8): string =
   result[0] = digits[int(b shr 4)]
   result[1] = digits[int(b and 0x0F)]
 
+proc spanTextIsUtf8(s: string): bool =
+  ## Well-formed UTF-8 as RFC 3629 defines it. `std/unicode.validateUtf8`
+  ## is not this gate: it accepts surrogates, overlong forms and code
+  ## points above U+10FFFF.
+  isWellFormedUtf8(s.toOpenArrayByte(0, s.high))
+
 proc requireUtf8(s: string, what: string): Result[void, string] =
   ## Every string a span record or `spantype.ns` carries is UTF-8 text.
-  if validateUtf8(s) >= 0:
+  if not spanTextIsUtf8(s):
     return err("span record: " & what & " is not UTF-8")
   ok()
 
@@ -835,7 +842,7 @@ proc parseSpanTypeNamespace*(data: openArray[byte]):
     var name = newString(nameLen)
     for j in 0 ..< nameLen:
       name[j] = char(data[nameOff + j])
-    if validateUtf8(name) >= 0:
+    if not spanTextIsUtf8(name):
       return err("spantype.ns: name of type " & $typeId & " is not UTF-8")
     var ids = newSeq[uint64](spanCount)
     for j in 0 ..< spanCount:
