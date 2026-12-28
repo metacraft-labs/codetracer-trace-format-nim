@@ -107,6 +107,8 @@ import codetracer_trace_types
 import codetracer_trace_writer/span_stream
 import codetracer_trace_writer/meta_dat
 import codetracer_trace_writer/multi_stream_writer
+import codetracer_trace_writer/compact_profile
+import codetracer_ctfs/zstd_bindings
 
 const TestRecordingId = "01949fcc-7d92-7e9c-aaaa-bbbbbbbbbbbb"
 
@@ -1370,6 +1372,240 @@ proc span_stream_refuses_text_that_is_not_utf8() {.raises: [].} =
     "a span-type name that is not UTF-8 must be refused"
   echo "PASS: span_stream_refuses_text_that_is_not_utf8"
 
+proc findBytes(data: openArray[byte], needle: string): int =
+  ## First offset of `needle` in `data`, or -1.
+  if needle.len == 0 or data.len < needle.len:
+    return -1
+  for i in 0 .. data.len - needle.len:
+    var match = true
+    for j in 0 ..< needle.len:
+      if data[i + j] != byte(needle[j]):
+        match = false
+        break
+    if match:
+      return i
+  -1
+
+proc spliceSameLen(data: var seq[byte], placeholder, replacement: string) =
+  doAssert placeholder.len == replacement.len
+  let off = findBytes(data, placeholder)
+  doAssert off >= 0, "placeholder bytes missing: " & placeholder
+  for j in 0 ..< replacement.len:
+    data[off + j] = byte(replacement[j])
+
+proc writePlaceholderContainer(spanType, label: string): seq[byte] =
+  ## A finished full-profile container holding one span, written by the
+  ## production span writer.
+  var ctfs = createCtfs()
+  let wRes = initSpanStreamWriter(ctfs)
+  doAssert wRes.isOk, wRes.error
+  var writer = wRes.get()
+  let span = SpanRecord(spanId: 1, status: spanStatusOk, endStep: 1,
+    spanType: spanType, label: label)
+  doAssert writeSpan(ctfs, writer, span).isOk, "writeSpan of placeholder failed"
+  doAssert span_stream.flush(ctfs, writer).isOk
+  doAssert writeSpanTypeNamespace(ctfs, writer).isOk
+  ctfs.toBytes()
+
+proc decompressOnlySpanChunk(full: seq[byte]): seq[byte] =
+  ## `spans.dat` of a writer-produced container, inflated to the record bytes
+  ## the reader actually walks.
+  let datRes = readInternalFile(full, SpansDataFileName)
+  doAssert datRes.isOk, datRes.error
+  let dat = datRes.get()
+  doAssert dat.len > 0
+  let frameSize = ZSTD_getFrameContentSize(unsafeAddr dat[0], csize_t(dat.len))
+  doAssert frameSize != ZSTD_CONTENTSIZE_UNKNOWN and
+    frameSize != ZSTD_CONTENTSIZE_ERROR
+  result = newSeq[byte](int(frameSize))
+  if frameSize > 0:
+    let n = ZSTD_decompress(addr result[0], csize_t(frameSize),
+      unsafeAddr dat[0], csize_t(dat.len))
+    doAssert ZSTD_isError(n) == 0
+    result.setLen(int(n))
+
+proc firstLengthPrefixedRecord(chunk: seq[byte]): seq[byte] =
+  doAssert chunk.len > 0
+  var pos = 0
+  var shift = 0
+  var recLen = 0
+  while true:
+    doAssert pos < chunk.len
+    let b = chunk[pos]
+    pos += 1
+    recLen = recLen or (int(b and 0x7F) shl shift)
+    if (b and 0x80) == 0:
+      break
+    shift += 7
+  doAssert pos + recLen <= chunk.len
+  result = newSeq[byte](recLen)
+  for i in 0 ..< recLen:
+    result[i] = chunk[pos + i]
+
+proc compactMembersMutating(full: seq[byte], memberName, placeholder,
+    replacement: string): seq[byte] =
+  ## Compact conversion stores `spans.dat` as its inflated content
+  ## (`ctfs-container.md` §1f), so a same-length splice of a member payload
+  ## lands on the bytes the writer produced.
+  let members = compactMembersOf(full)
+  doAssert members.isOk, members.error
+  var list = members.get()
+  var found = false
+  for i in 0 ..< list.len:
+    if list[i].name == memberName:
+      spliceSameLen(list[i].payload, placeholder, replacement)
+      found = true
+  doAssert found, memberName & " missing from compact members"
+  let enc = encodeCompactContainer(list)
+  doAssert enc.isOk, enc.error
+  enc.get()
+
+proc refuseWrite(spanType, label, field, refusal, tag: string) =
+  var span = SpanRecord(spanId: 1, status: spanStatusOk, endStep: 1,
+    spanType: "t", label: "l")
+  if field == "span_type":
+    span.spanType = spanType
+  elif field == "label":
+    span.label = label
+  elif field == "metadata key":
+    span.metadata = @[(label, "v")]
+  elif field == "metadata value":
+    span.metadata = @[("k", label)]
+  elif field == "external_recording":
+    span.isExternal = true
+    span.externalRecording = label
+    span.externalPath = "p.ct"
+  elif field == "external_path":
+    span.isExternal = true
+    span.externalRecording = "rec"
+    span.externalPath = label
+  else:
+    doAssert false, "unknown field " & field
+  let enc = encodeSpanRecord(span)
+  doAssert enc.isErr, tag & ": the encoder accepted bytes that are not UTF-8"
+  doAssert enc.error == refusal,
+    tag & ": writer refusal text changed: " & enc.error
+
+  var ctfs = createCtfs()
+  let wRes = initSpanStreamWriter(ctfs)
+  doAssert wRes.isOk, wRes.error
+  var writer = wRes.get()
+  let wr = writeSpan(ctfs, writer, span)
+  doAssert wr.isErr, tag & ": writeSpan accepted bytes that are not UTF-8"
+  doAssert wr.error == refusal,
+    tag & ": writeSpan refusal text changed: " & wr.error
+
+proc refuseReadLabel(placeholder, replacement, tag: string) =
+  ## Change the label bytes inside the writer-produced `spans.dat` (after
+  ## inflating the chunk the writer sealed) and require the record reader
+  ## and the stream reader to refuse them.
+  let full = writePlaceholderContainer("typPLACE", placeholder)
+  var chunk = decompressOnlySpanChunk(full)
+  spliceSameLen(chunk, placeholder, replacement)
+  let rec = firstLengthPrefixedRecord(chunk)
+  let decoded = decodeSpanRecord(rec)
+  doAssert decoded.isErr,
+    tag & ": decodeSpanRecord accepted bytes that are not UTF-8"
+  doAssert decoded.error == "span record: label is not UTF-8",
+    tag & ": decoder refusal text changed: " & decoded.error
+
+  let image = compactMembersMutating(full, SpansDataFileName, placeholder,
+    replacement)
+  let rRes = initSpanStreamReader(image)
+  doAssert rRes.isOk, tag & ": compact span stream would not open: " &
+    rRes.error
+  var reader = rRes.get()
+  let got = reader.readSpan(0)
+  doAssert got.isErr,
+    tag & ": the stream reader accepted bytes that are not UTF-8"
+  doAssert got.error == "span record: label is not UTF-8",
+    tag & ": stream reader refusal text changed: " & got.error
+
+proc refuseReadTypeName(placeholder, replacement, tag: string) =
+  ## Change the type-name bytes inside the writer-produced `spantype.ns`.
+  let full = writePlaceholderContainer(placeholder, "labPLACE")
+  var ns = readInternalFile(full, SpanTypeNamespaceFileName).get()
+  spliceSameLen(ns, placeholder, replacement)
+  let parsed = parseSpanTypeNamespace(ns)
+  doAssert parsed.isErr,
+    tag & ": parseSpanTypeNamespace accepted bytes that are not UTF-8"
+  doAssert parsed.error == "spantype.ns: name of type 0 is not UTF-8",
+    tag & ": spantype.ns refusal text changed: " & parsed.error
+
+  let image = compactMembersMutating(full, SpanTypeNamespaceFileName,
+    placeholder, replacement)
+  let nsRead = readSpanTypeNamespace(image)
+  doAssert nsRead.isErr,
+    tag & ": readSpanTypeNamespace accepted bytes that are not UTF-8"
+  doAssert nsRead.error == "spantype.ns: name of type 0 is not UTF-8",
+    tag & ": readSpanTypeNamespace refusal text changed: " & nsRead.error
+
+proc acceptRoundTrip(text, tag: string) =
+  var span = SpanRecord(spanId: 1, status: spanStatusOk, endStep: 1,
+    spanType: text, label: text, metadata: @[(text, text)])
+  let enc = encodeSpanRecord(span)
+  doAssert enc.isOk, tag & ": the encoder refused well-formed UTF-8: " &
+    (if enc.isErr: enc.error else: "")
+  let decoded = decodeSpanRecord(enc.get())
+  doAssert decoded.isOk, tag & ": the decoder refused well-formed UTF-8: " &
+    (if decoded.isErr: decoded.error else: "")
+  doAssert decoded.get().spanType == text and decoded.get().label == text,
+    tag & ": span text did not round-trip"
+
+  let full = writePlaceholderContainer(text, text)
+  let rRes = initSpanStreamReader(full)
+  doAssert rRes.isOk, tag & ": reader would not open: " & rRes.error
+  var reader = rRes.get()
+  let got = reader.readSpan(0)
+  doAssert got.isOk, tag & ": stream reader refused well-formed UTF-8: " &
+    (if got.isErr: got.error else: "")
+  doAssert got.get().spanType == text and got.get().label == text,
+    tag & ": container round-trip changed the text"
+  let ns = readSpanTypeNamespace(full)
+  doAssert ns.isOk, tag & ": spantype.ns reader refused well-formed UTF-8: " &
+    (if ns.isErr: ns.error else: "")
+  doAssert ns.get().len == 1 and ns.get()[0].name == text,
+    tag & ": spantype.ns name did not round-trip"
+
+proc span_stream_strict_utf8() {.raises: [].} =
+  ## Span-record strings and `spantype.ns` names are UTF-8 text. The gate
+  ## must refuse every ill-formed sequence, including those
+  ## `std/unicode.validateUtf8` accepts: UTF-16 surrogates (`ED A0 80`),
+  ## overlong forms (`E0 80 AF`) and code points above U+10FFFF
+  ## (`F4 90 80 80`). `C0 80`, a truncated sequence and a lone continuation
+  ## byte must also be refused. Well-formed boundaries U+D7FF, U+E000,
+  ## U+10FFFF, a NUL byte and the empty string must pass.
+  const illFormed = [
+    ("\xED\xA0\x80", "xxx", "UTF-16 surrogate U+D800"),
+    ("\xE0\x80\xAF", "xxx", "overlong '/'"),
+    ("\xF4\x90\x80\x80", "xxxx", "code point above U+10FFFF"),
+    ("\xC0\x80", "xx", "overlong NUL (C0 80)"),
+    ("\xC3", "x", "truncated two-byte sequence"),
+    ("\x80", "x", "lone continuation byte"),
+  ]
+
+  for (bytes, placeholder, tag) in illFormed:
+    refuseWrite(bytes, bytes, "label", "span record: label is not UTF-8", tag)
+    refuseWrite(bytes, bytes, "span_type",
+      "span record: span_type is not UTF-8", tag)
+    refuseWrite(bytes, bytes, "metadata key",
+      "span record: metadata key is not UTF-8", tag)
+    refuseWrite(bytes, bytes, "metadata value",
+      "span record: metadata value is not UTF-8", tag)
+    refuseWrite(bytes, bytes, "external_recording",
+      "span record: external_recording is not UTF-8", tag)
+    refuseWrite(bytes, bytes, "external_path",
+      "span record: external_path is not UTF-8", tag)
+    refuseReadLabel(placeholder, bytes, tag)
+    refuseReadTypeName(placeholder, bytes, tag)
+
+  acceptRoundTrip("\xED\x9F\xBF", "U+D7FF")
+  acceptRoundTrip("\xEE\x80\x80", "U+E000")
+  acceptRoundTrip("\xF4\x8F\xBF\xBF", "U+10FFFF")
+  acceptRoundTrip("a\x00b", "NUL as a normal character")
+  acceptRoundTrip("", "empty string")
+  echo "PASS: span_stream_strict_utf8"
+
 # ---------------------------------------------------------------------------
 
 span_stream_roundtrip_both_bindings()
@@ -1383,3 +1619,4 @@ span_stream_fail_closed_decode()
 span_stream_page_by_span_id()
 span_stream_multi_stream_writer_gating()
 span_stream_refuses_text_that_is_not_utf8()
+span_stream_strict_utf8()
