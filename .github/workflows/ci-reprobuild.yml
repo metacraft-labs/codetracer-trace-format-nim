@@ -285,6 +285,10 @@ jobs:
           # Every repository this job reads is public, so the job's own token,
           # which lasts as long as the job, is all it needs.
           gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-trace-format-nim
 
       - name: Require a reviewed Windows SDK binding for the installed engine
         # The Windows SDK bindings were reviewed against one Reprobuild SDK
@@ -706,9 +710,13 @@ jobs:
           # with the companion revisions that pinned revision locks.
           # .github/scripts/bind-unix-constructor.sh binds the same pin; the
           # identity step below requires the two to agree.
-          gh-token: ${{ github.token }}
           # The job's own token lasts as long as the job, so setup-dev-env
           # needs no credential broker here.
+          gh-token: ${{ github.token }}
+          # `repositories` names this repository alone, the only one the job's
+          # own token is installed on: setup-dev-env checks that and keeps the
+          # token to its own steps.
+          repositories: codetracer-trace-format-nim
 
       - name: Report measured Repro source identity
         # setup-dev-env reports the engine it installed. It is the pin, not an
