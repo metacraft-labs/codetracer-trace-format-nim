@@ -29,7 +29,7 @@
 
 import std/os
 import results
-import codetracer_trace_writer/multi_stream_writer
+import codetracer_trace_writer/[multi_stream_writer, interning_table]
 import codetracer_trace_writer/exec_stream
 import codetracer_trace_writer/value_stream
 import codetracer_trace_writer/call_stream
@@ -286,7 +286,73 @@ proc test_attach_rejects_nil() {.raises: [].} =
   doAssert res.isErr, "attach to nil ctfs must fail"
   echo "PASS: test_attach_rejects_nil"
 
+proc test_shared_function_ids() {.raises: [].} =
+  for conflict in [false, true]:
+    let path = tmpPath("attach_functions_" & $conflict & ".ct")
+    rm(path)
+    var owner = createCtfsStreaming(path).get()
+    var tables = initTraceInterningTables(owner).get()
+    doAssert owner.ensureQualifiedFunctionId(tables, "native", "_double").get() == 0
+    var vm = initMultiStreamWriterAttached(addr owner, "gdscript",
+      recordingId = PinnedId, sharedInterning = addr tables, qualifier = "gdscript").get()
+    doAssert vm.registerFunction("_double").get() == 1
+    doAssert vm.registerFunction("_double").get() == 1
+    doAssert vm.registerFunction("_summarise").get() == 2
+    if conflict:
+      doAssert owner.ensureQualifiedFunctionId(tables, "native", "other").get() == 1
+      let failure = vm.close()
+      doAssert failure.isErr
+      doAssert failure.error == "funcs.dat: another producer occupied a deferred function id"
+    else:
+      doAssert vm.close().isOk
+      doAssert tables.funcs.count == 3
+    owner.closeCtfs()
+    rm(path)
+
+proc test_shared_path_prefix() {.raises: [].} =
+  let path = tmpPath("attach_native_path.ct")
+  rm(path)
+  var owner = createCtfsStreaming(path).get()
+  var tables = initTraceInterningTables(owner).get()
+  doAssert owner.ensureQualifiedPathId(tables, "", "game.gd").get() == 0
+  var vm = initMultiStreamWriterAttached(addr owner, "gdscript",
+    recordingId = PinnedId, sharedInterning = addr tables, qualifier = "gdscript").get()
+  doAssert vm.enableLineCountTable().isErr
+  let id = vm.registerPath("game.gd").get()
+  doAssert id == 1
+  doAssert vm.registerPath("game.gd").get() == id
+  doAssert vm.registerPathVersion("game.gd", 3).isErr
+  doAssert vm.registerSourceView(id, 0, "source", "hello".toBytes, @[]).isOk
+  doAssert vm.registerStep(id, 2, @[]).isOk
+  doAssert vm.close().isOk
+  owner.closeCtfs()
+  let bytes = readWholeFile(path)
+  var reader = initExecStreamReader(bytes).get()
+  let step = reader.readEvent(0).get()
+  doAssert step.kind == sekAbsoluteStep
+  doAssert step.globalLineIndex == DefaultLinesPerFile + 1
+  rm(path)
+
+proc test_shared_path_growth_is_refused_before_append() {.raises: [].} =
+  let path = tmpPath("attach_late_path.ct")
+  rm(path)
+  var owner = createCtfsStreaming(path).get()
+  var tables = initTraceInterningTables(owner).get()
+  var vm = initMultiStreamWriterAttached(addr owner, "gdscript",
+    recordingId = PinnedId, sharedInterning = addr tables, qualifier = "gdscript").get()
+  doAssert vm.enableLineCountTable().isOk
+  doAssert vm.registerPath("game.gd", lineCount = 3).get() == 0
+  doAssert owner.ensureQualifiedPathIdWithLineCount(tables, "native", "game.gd", 3).get() == 1
+  doAssert vm.registerPath("other.gd", lineCount = 3).isErr
+  doAssert vm.registerPathVersion("game.gd", 4).isErr
+  doAssert tables.paths.count == 2
+  owner.closeCtfs()
+  rm(path)
+
 when isMainModule:
+  test_shared_path_growth_is_refused_before_append()
+  test_shared_path_prefix()
+  test_shared_function_ids()
   test_attach_shares_container()
   test_owned_and_attach_stream_bytes_identical()
   test_attach_rejects_nil()

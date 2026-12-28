@@ -211,9 +211,9 @@ type
       ## (100000 lines of 1024), held as its rule rather than spelled out;
       ## on a line-only writer every entry is empty and unused.
     pathLineCounts: seq[uint64]
-    pendingFuncs: seq[tuple[path: string, line: uint64, name: string,
+    pendingFuncs: seq[tuple[id: uint64, path: string, line: uint64, name: string,
         pathId: Option[uint64]]]
-      ## Every function registered, by id. Records `0 ..< funcsWritten` are in
+      ## Functions in registration order. Shared ids can have gaps. Records `0 ..< funcsWritten` are in
       ## `funcs.dat`; the rest wait for their declaration path.
       ##
       ## A record is written as soon as it and every function before it can
@@ -843,6 +843,14 @@ proc initMultiStreamWriterAttached*(ctfs: ptr Ctfs, program: string,
   # sharing with MCR), create our own tables exactly as before — byte-identical.
   if sharedInterning != nil:
     w.sharedInterning = sharedInterning
+    # MCR publishes conventional source paths before attach. Their ordinals
+    # occupy full slots in the global line space even though their names and
+    # metadata belong to the owner. This also prevents a later opt-in to a
+    # different path layout over already published records.
+    let prefix = int(sharedInterning[].paths.count)
+    w.paths.setLen(prefix)
+    w.pathLineLengths.setLen(prefix)
+    w.pathLineCounts.setLen(prefix)
   else:
     let intRes = initTraceInterningTables(w.container)
     if intRes.isErr:
@@ -1065,6 +1073,13 @@ proc linehits*(w: var MultiStreamTraceWriter): var LinehitsBuilder =
 proc writeReadyFuncs(w: var MultiStreamTraceWriter,
     atClose = false): Result[void, string]
 
+proc checkPathPrefix(w: MultiStreamTraceWriter): Result[void, string] =
+  # A concurrent producer's new path has no entry in our position
+  # layout. Fail before writing anything, including a versioned record.
+  if w.sharedInterning != nil and w.sharedInterning[].paths.count != uint64(w.paths.len):
+    return err("paths.dat: owner changed the path table after VM attach")
+  ok()
+
 proc registerPath*(w: var MultiStreamTraceWriter,
     path: string,
     lineLengths: openArray[uint32] = [],
@@ -1100,6 +1115,7 @@ proc registerPath*(w: var MultiStreamTraceWriter,
   ## is not the recorded table (after the same normalisation) is refused,
   ## naming the path: positions already written depend on the file's size.
   ## The same table again, or none, returns the existing id.
+  ?w.checkPathPrefix()
   var table: seq[uint32]
   let idRes =
     if w.columnAwareSteps:
@@ -1227,6 +1243,7 @@ proc registerPathVersion*(w: var MultiStreamTraceWriter,
   ## is a different (and unbuilt) arithmetic.
   if w.closed:
     return err("writer is closed")
+  ?w.checkPathPrefix()
   if w.columnAwareSteps:
     return err("registerPathVersion: this writer is column-aware, whose " &
       "paths.dat records size a file in addressable columns; versioned " &
@@ -1475,6 +1492,10 @@ proc writeReadyFuncs(w: var MultiStreamTraceWriter,
     let line = max(w.pendingFuncs[i].line, 1'u64)
     let gli = w.funcLineBase(pathId) + (line - 1)
     let rec = encodeFuncRecord(gli, w.pendingFuncs[i].name)
+    # A deferred declaration already has callers referring to its id.
+    # Refuse a conflicting append before it can silently redirect those calls.
+    if w.interningPtr[].funcs.count != w.pendingFuncs[i].id:
+      return err("funcs.dat: another producer occupied a deferred function id")
     discard ?w.container.appendRecord(w.interningPtr[].funcs, rec)
     w.funcsWritten += 1
   ok()
@@ -1491,12 +1512,14 @@ proc registerFunctionAt*(w: var MultiStreamTraceWriter,
   let existing = w.funcIds.getOrDefault(key, high(uint64))
   if existing != high(uint64):
     return ok(existing)
-  let id = uint64(w.pendingFuncs.len)
+  # Native declarations can precede this writer or separate two batches.
+  # Only the unwritten suffix still needs space in the shared table.
+  let id = w.interningPtr[].funcs.count + uint64(w.pendingFuncs.len - w.funcsWritten)
   # The declaration file's id is the version current NOW, when the path is
   # registered already (`internal-files.md` §"`paths.dat` path versions"); a
   # version registered later must not move the function into its range.
   let pathId = if path.len > 0: w.pathIdIfRegistered(path) else: none(uint64)
-  w.pendingFuncs.add((path: path, line: line, name: key, pathId: pathId))
+  w.pendingFuncs.add((id: id, path: path, line: line, name: key, pathId: pathId))
   w.funcIds[key] = id
   ?w.writeReadyFuncs()
   ok(id)
@@ -1893,8 +1916,9 @@ proc flushCompletedCalls(w: var MultiStreamTraceWriter): Result[void, string] =
         child = parent
       if child.parentCallKey != -1 or child.depth != 0:
         return err("entry.dat: invalid finalized root")
-      if w.funcIds.hasKey("<toplevel>") and w.funcIds.getOrDefault("<toplevel>", high(uint64)) == 0 and
-          (childKey != 0 or child.functionId != 0):
+      let rootId = w.funcIds.getOrDefault(qualifiedPayload(w.qualifier, "<toplevel>"), high(uint64))
+      if w.pendingFuncs.len > 0 and rootId == w.pendingFuncs[0].id and
+          (childKey != 0 or child.functionId != rootId):
         return err("entry.dat: marked chain does not reach the synthetic root")
       w.recordedEntryValidated = true
   for (_, i) in order:
@@ -1975,7 +1999,12 @@ proc markCurrentCallAsEntry*(w: var MultiStreamTraceWriter): Result[void, string
   if w.closed: return err("entry.dat: writer is closed")
   if w.callStack.len == 0: return err("entry.dat: no active call to mark")
   let pending = w.callStack[^1]
-  if pending.functionId >= uint64(w.funcIds.len):
+  var registered = false
+  for declaration in w.pendingFuncs:
+    if declaration.id == pending.functionId:
+      registered = true
+      break
+  if not registered:
     return err("entry.dat: active call has no registered function")
   let entry = RecordedEntryIdentity(callKey: pending.callKey,
       functionId: pending.functionId, entryStep: pending.entryStep)
