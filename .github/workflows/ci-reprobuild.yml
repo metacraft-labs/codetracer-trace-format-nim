@@ -147,7 +147,7 @@ jobs:
           # Deliberately no old hooks/config values or authentication metadata in output.
           printf 'Fresh checkout root created; prior checkout retained at %q\n' "$quarantine/workspace"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Capture actual initialized checkout Git templates
         if: matrix.os == 'linux'
@@ -471,7 +471,7 @@ jobs:
       # artifacts are the only way to find out why any of it actually fails.
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reprobuild-logs-${{ matrix.os }}-${{ matrix.arch }}
           path: |
@@ -483,7 +483,7 @@ jobs:
 
       - name: Retain constructor binding evidence
         if: always() && runner.os != 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: constructor-binding-${{ matrix.os }}-${{ matrix.arch }}
           path: .repro/constructor-binding/
@@ -492,7 +492,7 @@ jobs:
 
       - name: Retain checkout template authority hashes
         if: always() && matrix.os == 'linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trace-checkout-template-authority-${{ matrix.arch }}
           path: |
@@ -508,7 +508,7 @@ jobs:
 
       - name: Retain declared Windows quota bootstrap evidence
         if: always() && runner.os == 'Windows' && env.TRACE_NIM_QUOTA_BOOTSTRAP_ROOT != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trace-windows-quota-bootstrap-${{ matrix.arch }}
           path: |
@@ -611,7 +611,7 @@ jobs:
           # Deliberately no old hooks/config values or authentication metadata in output.
           printf 'Fresh checkout root created; prior checkout retained at %q\n' "$quarantine/workspace"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Capture actual initialized checkout Git templates
         shell: bash
@@ -790,7 +790,7 @@ jobs:
       # The same diagnostics upload as the job above; see the note there.
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reprobuild-logs-linux-arm64
           path: |
@@ -802,7 +802,7 @@ jobs:
 
       - name: Retain constructor binding evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: constructor-binding-linux-arm64
           path: .repro/constructor-binding/
@@ -811,7 +811,7 @@ jobs:
 
       - name: Retain checkout template authority hashes
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trace-checkout-template-authority-arm64
           path: |
