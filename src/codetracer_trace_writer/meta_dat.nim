@@ -134,8 +134,8 @@ when defined(nimPreviewSlimSystem):
 
 import std/options
 import std/strutils
-import std/unicode
 import results
+import ./utf8_bytes
 import ../codetracer_trace_types
 import ../codetracer_ctfs/types
 import ../codetracer_ctfs/container
@@ -587,11 +587,17 @@ type
     hasCorrelationIndex*: bool
     hasSourceReload*: bool
 
+proc metaTextIsUtf8(s: string): bool =
+  ## Well-formed UTF-8 as RFC 3629 defines it. `std/unicode.validateUtf8`
+  ## is not this gate: it accepts surrogates, overlong forms and code
+  ## points above U+10FFFF.
+  isWellFormedUtf8(s.toOpenArrayByte(0, s.high))
+
 proc metaTextRefusal*(s: string, what: string): string =
   ## Empty when `s` is UTF-8, as every string meta.dat carries is
   ## (`internal-files.md` §"Metadata (meta.dat)"); otherwise the refusal,
   ## naming the field.
-  if validateUtf8(s) < 0: ""
+  if metaTextIsUtf8(s): ""
   else: "meta.dat: " & what & " is not UTF-8"
 
 template refuseNonUtf8(s: string, what: string) =
@@ -814,7 +820,7 @@ proc readStringInto(data: openArray[byte], pos: var int, dest: var string,
   dest = newString(sLen)
   for i in 0 ..< sLen:
     dest[i] = char(data[pos + i])
-  if validateUtf8(dest) >= 0:
+  if not metaTextIsUtf8(dest):
     refuse("meta.dat: a string at byte " & $pos & " is not UTF-8")
   pos += sLen
   true
