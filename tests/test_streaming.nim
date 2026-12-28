@@ -5,7 +5,7 @@
 ##
 ## Migrated from codetracer-native-recorder/ct_recorder/tests/test_streaming_ctfs.nim
 
-import std/[os, strutils]
+import std/[os, strutils, tempfiles]
 import results
 import codetracer_ctfs
 
@@ -380,6 +380,83 @@ proc test_streaming_incremental_visibility() {.raises: [].} =
 
   echo "PASS: test_streaming_incremental_visibility"
 
+proc fillSteps(c: var Ctfs, path: string): seq[seq[byte]] {.raises: [].} =
+  ## The same writes for every container; the file's bytes after creation,
+  ## after each sync and after the close.
+  proc snapshot(images: var seq[seq[byte]]) {.raises: [].} =
+    let image = readCtfsFromFile(path)
+    doAssert image.isOk, "cannot read " & path & ": " & image.error
+    images.add image.get()
+  result.snapshot()
+  var members: seq[CtfsInternalFile]
+  for name in ["events.log", "meta.dat"]:
+    let added = c.addFile(name)
+    doAssert added.isOk, "addFile failed"
+    members.add added.get()
+  for round in 1 .. 3:
+    for i in 0 ..< members.len:
+      # The first member outgrows one block, so it gets a mapping block.
+      var data = newSeq[byte](if i == 0: 5000 * round else: 40)
+      for k in 0 ..< data.len: data[k] = byte((k * (round + i + 1)) and 0xff)
+      let wrote = c.writeToFile(members[i], data)
+      doAssert wrote.isOk, "writeToFile failed"
+      c.syncEntry(members[i])
+      result.snapshot()
+  let closed = c.closeCtfs()
+  doAssert closed.isOk, "closeCtfs failed: " & closed.error
+  result.snapshot()
+
+proc test_streaming_on_an_open_file() {.raises: [CatchableError].} =
+  ## A container on a file the caller opened is byte for byte the one created
+  ## by path, at every step, its members read back, and no file is created at
+  ## the name it is given.
+  let dir = createTempDir("ctfs_open_file_", "")
+  defer: removeDir(dir)
+  for mode in [lpmHosted, lpmInGuest, lpmFileOnly]:
+    for blockSize in [1024'u32, DefaultBlockSize]:
+      let byName = dir / ("named-" & $mode & "-" & $blockSize & ".ct")
+      let opened = dir / ("opened-" & $mode & "-" & $blockSize & ".ct")
+      let label = dir / "never-created.ct"
+
+      let named = createCtfsStreaming(byName, blockSize, livePage = mode)
+      doAssert named.isOk, "by name: " & named.error
+      var a = named.get()
+      let expected = a.fillSteps(byName)
+
+      let onFile = createCtfsStreaming(open(opened, fmReadWrite), label,
+                                       blockSize, livePage = mode)
+      doAssert onFile.isOk, "on an open file: " & onFile.error
+      var b = onFile.get()
+      doAssert b.isStreaming and b.streamPath == label
+      let actual = b.fillSteps(opened)
+
+      doAssert expected.len == actual.len
+      for i in 0 ..< expected.len:
+        doAssert expected[i] == actual[i],
+          $mode & ", " & $blockSize & "-byte blocks: step " & $i & " differs"
+      for (member, size) in [("events.log", 30000), ("meta.dat", 120)]:
+        let back = readInternalFile(actual[^1], member, blockSize)
+        doAssert back.isOk and back.get().len == size, member & " read back"
+      doAssert not fileExists(label), "a file was created at the name"
+  echo "PASS: test_streaming_on_an_open_file"
+
+proc test_streaming_open_file_refusals() {.raises: [CatchableError].} =
+  ## A missing file, a file that already holds something, and a block size
+  ## the format doesn't have are refused, and nothing is written.
+  let dir = createTempDir("ctfs_open_file_", "")
+  defer: removeDir(dir)
+  let path = dir / "held.bin"
+  writeFile(path, "held")
+  let held = createCtfsStreaming(open(path, fmReadWriteExisting), path)
+  doAssert held.isErr and "not empty" in held.error
+  doAssert readFile(path) == "held"
+  doAssert createCtfsStreaming(File(nil), "nothing").isErr
+  let empty = dir / "empty.bin"
+  doAssert createCtfsStreaming(open(empty, fmReadWrite), empty,
+                               blockSize = 1000).isErr
+  doAssert getFileSize(empty) == 0
+  echo "PASS: test_streaming_open_file_refusals"
+
 # Run all tests
 test_streaming_basic()
 test_streaming_multiple_files()
@@ -387,3 +464,5 @@ test_streaming_large_data()
 test_non_streaming_unchanged()
 test_streaming_incremental_visibility()
 test_streaming_crosses_level_2_boundary()
+test_streaming_on_an_open_file()
+test_streaming_open_file_refusals()
