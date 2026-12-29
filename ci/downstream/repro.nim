@@ -8,7 +8,7 @@
 ## declaring it there would put it in this repository's develop set and in
 ## every refresh of its lock. Here it is a test pin, refreshed by hand.
 ##
-## Consumer: `.github/workflows/downstream.yml`. Its `resolve` job reads the
+## Consumer: `.github/workflows/downstream-consumers.yml`. Its `resolve` job reads the
 ## `codetracer` revision from `ci/downstream/repro.lock` (or takes a 40-hex
 ## `codetracer_revision` from a manual dispatch) through
 ## `ci/downstream/codetracer-revision.sh`. The `consumers` job clones

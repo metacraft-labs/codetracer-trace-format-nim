@@ -25,7 +25,7 @@
 #       codetracer-visual-replay/          nim-stackable-hooks), at the revision
 #       ...                                codetracer's locks pin
 #
-#   .github/workflows/downstream.yml builds exactly this layout in CI.
+#   .github/workflows/downstream-consumers.yml builds exactly this layout in CI.
 #
 # THE CONSUMERS, AND WHY EACH RUNS WHAT IT RUNS
 #   codetracer-readers

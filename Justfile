@@ -48,7 +48,7 @@ test:
     just test-downstream-lane
 
 # The downstream lane's own contract (no network, no consumer is run): the
-# workflow `.github/workflows/downstream.yml` exists, runs on the mainline
+# workflow `.github/workflows/downstream-consumers.yml` exists, runs on the mainline
 # branches, pins codetracer only by `ci/downstream/repro.lock` or a 40-hex
 # dispatch input, runs every consumer `ci/downstream/run-consumers.sh` defines
 # and never lets provisioning reset this checkout; the resolver and the
@@ -63,7 +63,7 @@ test-downstream-lane:
 # Run this repository's consumers against this checkout (see AGENTS.md,
 # "Downstream lane"). Needs a sibling layout like CI's: CT_DIR is the
 # codetracer checkout beside this one.
-# ci-test-audit: covered-by downstream.yml (runs ci/downstream/run-consumers.sh once per consumer, the script this recipe wraps)
+# ci-test-audit: covered-by downstream-consumers.yml (runs ci/downstream/run-consumers.sh once per consumer, the script this recipe wraps)
 test-downstream CT_DIR="../codetracer" *CONSUMERS="all":
     bash ci/downstream/run-consumers.sh --ct-dir {{CT_DIR}} {{CONSUMERS}}
 

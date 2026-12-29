@@ -294,7 +294,7 @@ codetracer reads traces through this repository's reader, and most recorders
 write them through its writer. Each resolves this repository as a sibling
 checkout or a pinned flake input, so a breaking change here would otherwise
 first show up when a consumer's own CI next moves its pin.
-`.github/workflows/downstream.yml` holds every push to `agents` against
+`.github/workflows/downstream-consumers.yml` holds every push to `agents` against
 them, and can be started by hand from `agents` (codetracer-specs
 `Testing/Cross-Repo-CI-Integration.md`, "trace-format-nim downstream lane").
 A pull request into `dev` or `stable` runs only its `resolve` job, which has no

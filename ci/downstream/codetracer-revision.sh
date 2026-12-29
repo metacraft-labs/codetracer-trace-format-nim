@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # codetracer-revision.sh -- the codetracer commit the downstream lane
-# (.github/workflows/downstream.yml) tests this repository against.
+# (.github/workflows/downstream-consumers.yml) tests this repository against.
 #
 # Usage: ci/downstream/codetracer-revision.sh [DISPATCH_REVISION]
 #

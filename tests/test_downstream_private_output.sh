@@ -252,7 +252,7 @@ case "\$*" in *codetracer-native-recorder*) echo "$marker"; echo "$marker" >&2; 
 echo "public: \$*"
 SH
 awk '/^      - name: Fetch every flake input/ { s = 1; next } s && /^      - / { exit } s && r { sub(/^          /, ""); print } s && /^        run: \|/ { r = 1 }' \
-	"$ROOT/.github/workflows/downstream.yml" >"$tmp/prefetch.sh"
+	"$ROOT/.github/workflows/downstream-consumers.yml" >"$tmp/prefetch.sh"
 for want in 0 7; do
 	fresh_step
 	rc=0
@@ -274,7 +274,7 @@ grep -q "$marker" "$tmp/logs/public/codetracer-polkavm-recorder.log" 2>/dev/null
 	fail "the upload folder's files" "$(find "$tmp/logs" 2>&1)"
 
 echo "== the workflow publishes the public/ folder and nothing above it"
-workflow="$(grep -vE '^[[:space:]]*#' "$ROOT/.github/workflows/downstream.yml")"
+workflow="$(grep -vE '^[[:space:]]*#' "$ROOT/.github/workflows/downstream-consumers.yml")"
 uploads="$(grep -cE 'uses:.*(upload|cache|pages)' <<<"$workflow")"
 [ "$uploads" -eq 1 ] && grep -qE 'uses: actions/upload-artifact@' <<<"$workflow" &&
 	ok "one upload, no cache" || fail "one upload, no cache" "$(grep -nE 'uses:' <<<"$workflow")"

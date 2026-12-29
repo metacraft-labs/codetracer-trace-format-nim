@@ -9,7 +9,7 @@
 #
 # codetracer reads traces through this repository's reader and most recorders
 # write them through its writer; each resolves it as a sibling checkout or a
-# pinned flake input. Without .github/workflows/downstream.yml no workflow of
+# pinned flake input. Without .github/workflows/downstream-consumers.yml no workflow of
 # this repository builds or tests any consumer, so a breaking change is first
 # seen when a consumer's own CI next moves its pin (codetracer-pm
 # issues/2026-11-26-trace-format-nim-has-no-downstream-lane-though-codetracer-
@@ -46,7 +46,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-WF="$ROOT/.github/workflows/downstream.yml"
+WF="$ROOT/.github/workflows/downstream-consumers.yml"
 OTHER="$ROOT/.github/workflows/ci-reprobuild.yml"
 NIM="$ROOT/ci/downstream/repro.nim"
 RESOLVER="$ROOT/ci/downstream/codetracer-revision.sh"
