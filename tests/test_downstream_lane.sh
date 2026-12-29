@@ -66,7 +66,7 @@ fail() {
 	shift
 	for l in "$@"; do echo "       $l"; done
 }
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d)" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 # The top-level `on:` block's `<event>:` section, as text.

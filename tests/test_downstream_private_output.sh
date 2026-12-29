@@ -45,7 +45,7 @@ fail() {
 	failn=$((failn + 1))
 }
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d)" || exit 1
 cleanup() {
 	[ -z "${group:-}" ] || kill -KILL -- "-$group" 2>/dev/null
 	rm -rf "$tmp"
