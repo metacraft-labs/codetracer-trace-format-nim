@@ -16,23 +16,26 @@ import ./block_mapping
 proc startStreaming(file: File, name: string, blockSize, maxRootEntries: uint32,
                     encryption: CtfsEncryptionMethod, maxShards: uint8,
                     pageCapacity: int, livePage: LivePageMode,
-                    calls = StreamFileCalls()):
+                    calls = StreamFileCalls(), id = default(PageIdentity)):
                     Result[Ctfs, string] =
-  ## The container on the empty open `file`, for both overloads below. The
-  ## file is closed when this fails.
+  ## The container on the empty open `file`, or on the one `calls` reach,
+  ## which is `id`, for the overloads below. The file is closed when this
+  ## fails.
   var c = createCtfs(blockSize, maxRootEntries, encryption, maxShards)
   c.streamFile = file
   c.streamCalls = calls
   let rootEntries = int(headerRootEntryCount(c.data))
   if livePage != lpmFileOnly:
-    let page = createLivePage(c.streamFile, rootEntries, pageCapacity, name,
-                              livePage)
+    let page =
+      if calls.write == nil:
+        createLivePage(file, rootEntries, pageCapacity, name, livePage)
+      else:
+        createLivePage(id, rootEntries, pageCapacity, name, livePage,
+                       calls.share, calls.context)
     if page.isErr:
       discard c.closeStreamFile()
       return err(page.error)
     c.page = page.get()
-  if calls.write != nil:
-    c.streamFile = nil       # every write and the close are the caller's
   c.streamPath = name
   c.streaming = true
   c.deferWrites = true
@@ -52,8 +55,7 @@ proc createCtfsStreaming*(file: File, name: string,
                           encryption: CtfsEncryptionMethod = emNone,
                           maxShards: uint8 = DefaultMaxShards,
                           pageCapacity: int = DefaultPageCapacity,
-                          livePage: LivePageMode = lpmHosted,
-                          calls = StreamFileCalls()):
+                          livePage: LivePageMode = lpmHosted):
                           Result[Ctfs, string] =
   ## Create a new CTFS container (version 5) that streams writes to `file`,
   ## which the caller has already opened: a temporary file, for example. The
@@ -86,19 +88,10 @@ proc createCtfsStreaming*(file: File, name: string,
   ## by its pid and start time. `lpmFileOnly`: no page; readers follow the
   ## file alone until close, with the guarantees of a reader that cannot
   ## attach.
-  ##
-  ## `calls`: the caller may supply the write and the close
-  ## (`StreamFileCalls`). `file` is then read during this call, for its size
-  ## and its identity, and not used afterwards; its close is `calls.close`,
-  ## also when this call fails.
-  if (calls.write == nil) != (calls.close == nil):
-    return err("a streaming file's write and close are supplied together")
   if file.isNil:
     return err("no open file for the container " & name)
   var f = file
-  proc closeGiven() =
-    if calls.close != nil: discard calls.close(calls.context)
-    else: discard f.closeChecked()
+  proc closeGiven() = discard f.closeChecked()
   let refusal = blockSizeRefusal(blockSize)
   if refusal.len > 0:
     closeGiven()
@@ -111,7 +104,34 @@ proc createCtfsStreaming*(file: File, name: string,
     closeGiven()
     return err("cannot read the size of streaming file: " & name)
   startStreaming(f, name, blockSize, maxRootEntries, encryption, maxShards,
-                 pageCapacity, livePage, calls)
+                 pageCapacity, livePage)
+
+proc createCtfsStreaming*(calls: StreamFileCalls, name: string,
+                          blockSize: uint32 = DefaultBlockSize,
+                          maxRootEntries: uint32 = DefaultMaxRootEntries,
+                          encryption: CtfsEncryptionMethod = emNone,
+                          maxShards: uint8 = DefaultMaxShards,
+                          pageCapacity: int = DefaultPageCapacity,
+                          livePage: LivePageMode = lpmHosted):
+                          Result[Ctfs, string] =
+  ## The same on an empty file that only the caller has open: every call on it
+  ## is one of `calls`. When they can't reach it the creation fails; the
+  ## library doesn't try `name` instead. `calls.close` is called once, also
+  ## when this call fails.
+  template refuse(why: string) =
+    if calls.close != nil: discard calls.close(calls.context)
+    return err(why)
+  if calls.write == nil or calls.close == nil or calls.identity == nil:
+    refuse("a streaming file's write, close and identity are supplied together")
+  let refusal = blockSizeRefusal(blockSize)
+  if refusal.len > 0: refuse(refusal)
+  var id: PageIdentity
+  var size = 0'i64
+  if not calls.identity(calls.context, id, size):
+    refuse("cannot read the identity of streaming file: " & name)
+  if size != 0: refuse("the streaming file is not empty: " & name)
+  startStreaming(nil, name, blockSize, maxRootEntries, encryption, maxShards,
+                 pageCapacity, livePage, calls, id)
 
 proc createCtfsStreaming*(path: string, blockSize: uint32 = DefaultBlockSize,
                           maxRootEntries: uint32 = DefaultMaxRootEntries,

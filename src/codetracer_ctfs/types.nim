@@ -139,12 +139,11 @@ type
     swRefused  ## it wasn't, and the container must ask for no other one
 
   StreamFileCalls* = object
-    ## The caller may supply the write and the close of a streaming
-    ## container's file (`createCtfsStreaming` on an open file). With `write`
-    ## set, `close` must be set too; the container then keeps no handle of the
-    ## file and makes no other call on it once it is created.
+    ## A streaming container's file as the calls its caller makes on it
+    ## (`createCtfsStreaming` from calls). The library has no handle of the
+    ## file and never opens it by name. `share` may be left out.
     context*: pointer
-      ## Handed to both. It must stay valid until the container is closed.
+      ## Handed to each. It must stay valid until the container is closed.
     write*: proc (context: pointer, offset: int64, data: pointer,
                   len: int): StreamWrite {.nimcall, gcsafe, raises: [].}
       ## Writes `len` bytes at `data` to the file at `offset`: all of them, in
@@ -153,6 +152,12 @@ type
       ## stayed undone.
     close*: proc (context: pointer): bool {.nimcall, gcsafe, raises: [].}
       ## Called once, when the container is closed or could not be created.
+    identity*: proc (context: pointer, id: var PageIdentity,
+                     size: var int64): bool {.nimcall, gcsafe, raises: [].}
+      ## The file's identity (`fileIdentity`) and its size, read once, during
+      ## the creation. False: they can't be read, and the creation fails.
+    share*: SharePage
+      ## The live page's object. Nil: the library's own calls.
 
   SealItemKind* = enum
     ## The structural item kinds of `CTFS-Binary-Format.md` §2.15.4.
