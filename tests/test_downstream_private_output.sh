@@ -32,7 +32,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 DRIVER="${TFN_TEST_DRIVER:-$ROOT/ci/downstream/run-consumers.sh}"
 HELPER="$ROOT/ci/lib/build-quietly.sh"
-EXPECTED_ASSERTIONS=53
+EXPECTED_ASSERTIONS=62
 
 pass=0 failn=0
 ok() {
@@ -298,6 +298,7 @@ names="$(sed -nE 's/^      - (name: )?//; t p; d; :p; s/^(uses: [^@]*)@.*/\1/; p
 	cat <<'NAMES'
 uses: actions/checkout
 Read the codetracer pin
+Refuse a revision that is on none of codetracer's branches
 Plan the workspace layout
 Mint installation token for cross-repo sibling access
 Checkout the commit under test (the workspace root)
@@ -307,9 +308,12 @@ Resolve every sibling from codetracer's locks and homes
 Setup dev env + clone the private siblings
 Install repro for the native recorder's cross-repo rows
 Stage codetracer's provisioning action at the revision under test
+Realise codetracer's ci dev shell
+Mint the token for the sibling clones and the fetches after them
 Clone the public siblings from codetracer's locks
 Confirm the commit under test is still the sibling
 Fetch every flake input later steps evaluate, while the token is valid
+Fetch the native backend's Cargo dependencies, while the token is valid
 Allow direnv in the freshly cloned siblings
 codetracer-readers
 codetracer-native-recorder
@@ -319,8 +323,88 @@ codetracer-polkavm-recorder
 Upload the consumer logs
 NAMES
 )" ] && [ "$(sed -n '/^jobs:/,$p' <<<"$workflow" | sed -nE 's/^  ([^ ].*):.*/\1/p' | tr '\n' ' ')" = "resolve consumers " ] &&
-	[ "$(grep -cE '^[[:space:]]*(- )?(run|uses):' <<<"$workflow")" -eq $(($(wc -l <<<"$names") + 1)) ] &&
+	[ "$(grep -cE '^[[:space:]]*(- )?(run|uses):' <<<"$workflow")" -eq $(($(wc -l <<<"$names") + 2)) ] &&
 	ok "the jobs and steps are the known ones" || fail "the steps are the known ones" "$names"
+
+echo "== the App key: one job, no pull request, tokens for named repositories"
+# job_text NAME, step_text TEXT NAME: the workflow's lines of one job or step.
+job_text() { awk -v j="  $1:" '/^jobs:/ { i = 1; next } i && /^  [^ ]/ { p = ($0 == j) } i && p { print }' <<<"$workflow"; }
+step_text() { awk -v n="      - name: $2" '/^      - / { p = ($0 == n) } p { print }' <<<"$1"; }
+consumers="$(job_text consumers)"
+secrets_all="$(grep -ciE 'secrets|private-key|app-id' <<<"$workflow")"
+[ "$secrets_all" -gt 0 ] && [ "$secrets_all" -eq "$(grep -ciE 'secrets|private-key|app-id' <<<"$consumers")" ] &&
+	ok "no job but consumers names a secret" || fail "no job but consumers names a secret" "$(grep -niE 'secrets|private-key|app-id' <<<"$workflow")"
+want="    if: github.ref == 'refs/heads/agents' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+[ "$(grep -E '^    if:' <<<"$consumers")" = "$want" ] && ! grep -qE '^ *(pull_request_target|workflow_run|workflow_call|issue_comment|merge_group):' <<<"$workflow" &&
+	ok "consumers runs on a push to agents or by hand from agents, and on nothing else" || fail "consumers runs on a push to agents or by hand from agents, and on nothing else" "$(grep -E '^    if:' <<<"$consumers")"
+# The two token steps are all that gets the key, and ask for the same.
+[ "$(sed -n '/^on:/,/^  pull_request:/p' <<<"$workflow")" = "$(printf 'on:\n  push:\n    branches: [agents]\n  pull_request:')" ] &&
+	[ "$(grep -A1 -E '^ *permissions:' <<<"$workflow")" = "$(printf 'permissions:\n  contents: read')" ] &&
+	ok "a push trigger for agents alone; the workflow's own token reads contents" || fail "a push trigger for agents alone; the workflow's own token reads contents"
+stray="$(grep -E '(ci|clone)_token' <<<"$workflow" | grep -vE '^ +(id: (ci|clone)_token|gh-token: \$\{\{ steps\.(ci|clone)_token\.outputs\.token \}\})$')"
+[ -z "$stray" ] && ok "a token is handed over as gh-token and nowhere else" || fail "a token is handed over as gh-token and nowhere else" "$stray"
+wanted_mint="$(
+	cat <<'MINT'
+        uses: actions/create-github-app-token@
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: |
+            codetracer-native-backend
+            codetracer-native-recorder
+            codetracer-rr
+            codetracer-visual-replay
+            isonim-zgui
+            lldb-sys.rs
+          permission-contents: read
+MINT
+)"
+bad=""
+for name in "Mint installation token for cross-repo sibling access" "Mint the token for the sibling clones and the fetches after them"; do
+	got="$(step_text "$consumers" "$name" | sed -E '1d; /^        id: (ci|clone)_token$/d; /^$/d; s/(token@).*/\1/')"
+	[ "$got" = "$wanted_mint" ] || bad+="$name:"$'\n'"$got"$'\n'
+done
+[ -z "$bad" ] && [ "$secrets_all" -eq 4 ] && [ "$(grep -c 'create-github-app-token@' <<<"$workflow")" -eq 2 ] &&
+	ok "the key goes to two token steps alone, each for the named repositories, contents: read" ||
+	fail "the key goes to two token steps alone, each for the named repositories, contents: read" "$bad$(grep -niE 'secrets|private-key|app-id' <<<"$workflow")"
+missing=""
+for n in $(sed -nE 's/^ALWAYS_PRIVATE=\((.*)\)$/\1/p' "$ROOT/ci/downstream/run-consumers.sh"); do
+	grep -qx " *$n" <<<"$wanted_mint" || missing+=" $n"
+done
+[ -z "$missing" ] && grep -q '^ALWAYS_PRIVATE=(..*)$' "$ROOT/ci/downstream/run-consumers.sh" &&
+	ok "every repository the driver holds to be private is named" || fail "every repository the driver holds to be private is named" "$missing"
+clone="$(step_text "$consumers" "Clone the public siblings from codetracer's locks")"
+order="$(sed -nE 's/^      - (name: )?//p' <<<"$consumers" | grep -B2 -x "Clone the public siblings from codetracer's locks" | tr '\n' '|')"
+grep -qxF '          gh-token: ${{ steps.clone_token.outputs.token }}' <<<"$clone" &&
+	grep -qxF '        id: clone_token' <<<"$(step_text "$consumers" "Mint the token for the sibling clones and the fetches after them")" &&
+	grep -qF "if ! grep -q '^  gh-token:'" <<<"$consumers" &&
+	[ "$order" = "Realise codetracer's ci dev shell|Mint the token for the sibling clones and the fetches after them|Clone the public siblings from codetracer's locks|" ] &&
+	ok "the provisioning action gets the token minted right before it, after the dev shell" ||
+	fail "the provisioning action gets the token minted right before it, after the dev shell" "$clone"
+
+echo "== the fetch of the native backend's Cargo dependencies"
+fetch_step="$(step_text "$consumers" "Fetch the native backend's Cargo dependencies, while the token is valid")"
+sed -n '/^          run: |$/,$p' <<<"$fetch_step" | sed '1d; s/^            //' | sed 's#\${{ steps.plan.outputs.ct-dir }}#'"$tmp/ws/codetracer"'#' >"$tmp/fetch.sh"
+cat >"$tmp/bin/cargo" <<SH
+#!/usr/bin/env bash
+[ "\$*" = fetch ] || exit 9
+echo changed >>Cargo.lock
+echo "$marker"
+echo "$marker" >&2
+exit "\$FAKE_RC"
+SH
+for want in 0 7; do
+	fresh_step
+	echo locked >"$tmp/ws/codetracer-native-backend/Cargo.lock"
+	rc=0
+	(cd "$tmp/self" && "${step_env[@]}" FAKE_RC="$want" bash -eo pipefail "$tmp/fetch.sh") >"$tmp/stdout" 2>"$tmp/stderr" || rc=$?
+	leak="$(published)"
+	[ "$rc" -eq "$want" ] && [ -z "$leak" ] && kept && [ "$(cat "$tmp/ws/codetracer-native-backend/Cargo.lock")" = locked ] &&
+		grep -qxF '          gh-token: ${{ steps.clone_token.outputs.token }}' <<<"$fetch_step" &&
+		ok "exit $want: withheld and kept, with the second token, the lock as it was" ||
+		fail "exit $want: withheld and kept, with the second token, the lock as it was (rc $rc): $leak" "$(cat "$tmp/stdout" "$tmp/stderr")"
+done
 steps="$(grep -cE 'run: bash ci/downstream/run-consumers\.sh ' <<<"$workflow")"
 answers="$(grep -cF -e 'TFN_DOWNSTREAM_RESOLVED: ${{ steps.resolve.outcome }}' \
 	-e 'TFN_DOWNSTREAM_PLANNED: ${{ steps.plan.outputs.siblings }}' \

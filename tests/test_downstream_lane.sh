@@ -15,7 +15,7 @@
 # issues/2026-11-26-trace-format-nim-has-no-downstream-lane-though-codetracer-
 # and-the-recorders-build-it.md). This test fails on a tree with no such lane,
 # and on a lane that:
-#   * does not run on push and pull_request to the mainline branches its other
+#   * does not run on pull_request to the mainline branches its other
 #     workflows run on (dev, stable);
 #   * takes codetracer from anywhere but ci/downstream/repro.lock or a 40-hex
 #     workflow_dispatch input -- in particular from a branch tip;
@@ -53,7 +53,7 @@ RESOLVER="$ROOT/ci/downstream/codetracer-revision.sh"
 DRIVER="$ROOT/ci/downstream/run-consumers.sh"
 # The number of assertions this suite makes when every section runs. A
 # section that is deleted or short-circuited changes it, and the suite fails.
-EXPECTED_ASSERTIONS=54
+EXPECTED_ASSERTIONS=63
 
 pass=0 failn=0
 ok() {
@@ -108,20 +108,24 @@ case "$(basename "$WF")" in
 *) fail "its name says 'downstream'" ;;
 esac
 
-echo "== it runs on push and pull_request to the mainline branches"
-for ev in push pull_request; do
-	got="$(event_branches "$ev" | paste -sd, -)"
-	if [ "$got" = "dev,stable" ]; then
-		ok "on.$ev branches are dev and stable"
-	else
-		fail "on.$ev branches are dev and stable" "got: '$got'"
-	fi
-	if [ "$got" = "$(event_branches "$ev" "$OTHER" | paste -sd, -)" ]; then
-		ok "on.$ev branches match ci-reprobuild.yml's"
-	else
-		fail "on.$ev branches match ci-reprobuild.yml's"
-	fi
-done
+echo "== it runs on push to agents and on pull_request to the mainline branches"
+got="$(event_branches push | paste -sd, -)"
+if [ "$got" = agents ]; then
+	ok "on.push branches are agents alone"
+else
+	fail "on.push branches are agents alone" "got: '$got'"
+fi
+got="$(event_branches pull_request | paste -sd, -)"
+if [ "$got" = "dev,stable" ]; then
+	ok "on.pull_request branches are dev and stable"
+else
+	fail "on.pull_request branches are dev and stable" "got: '$got'"
+fi
+if [ "$got" = "$(event_branches pull_request "$OTHER" | paste -sd, -)" ]; then
+	ok "on.pull_request branches match ci-reprobuild.yml's"
+else
+	fail "on.pull_request branches match ci-reprobuild.yml's"
+fi
 if grep -q '^      codetracer_revision:' <<<"$(on_event workflow_dispatch)"; then
 	ok "workflow_dispatch takes an optional codetracer_revision input"
 else
@@ -154,10 +158,103 @@ fi
 # `<name>=dev` in a siblings list, `refs/heads/...`. Action refs (`uses:
 # owner/repo/path@dev`) name the action's revision, not a tested repository.
 if grep -nE '(^ *ref: *(main|master|dev|stable|agents)\b|codetracer[-a-z]*(=|@) *(main|master|dev|stable|agents)\b|refs/heads/)' "$WF" |
-	grep -v 'uses:' >"$tmp/branches"; then
+	grep -vE "uses:|github\.ref == 'refs/heads/agents'" >"$tmp/branches"; then
 	fail "the workflow names no branch for a tested repository" "$(cat "$tmp/branches")"
 else
 	ok "the workflow names no branch for a tested repository"
+fi
+
+echo "== that revision is on codetracer's own agents, dev or stable"
+resolve_job="$(awk '/^  resolve:$/ { r = 1; next } r && /^  [^ ]/ { exit } r && !/^ *#/ { print }' "$WF")"
+if [ "$(grep -A4 "^      - name: Refuse a revision that is on none of codetracer's branches$" <<<"$resolve_job")" = "$(
+	cat <<'STEP'
+      - name: Refuse a revision that is on none of codetracer's branches
+        shell: bash
+        env:
+          CT_REV: ${{ steps.rev.outputs.rev }}
+        run: bash ci/downstream/codetracer-on-its-branches.sh "${CT_REV}"
+STEP
+)" ] && ! grep -qE 'continue-on-error|always\(\)|secrets' <<<"$resolve_job" && grep -qx '    needs: resolve' "$WF"; then
+	ok "the resolve job, which has no secret, checks it before the consumers job starts"
+else
+	fail "the resolve job, which has no secret, checks it before the consumers job starts" "$resolve_job"
+fi
+# A stand-in codetracer: a commit on each branch, and one on none of them that
+# the remote serves by its hash all the same.
+on_branches="$ROOT/ci/downstream/codetracer-on-its-branches.sh"
+origin="$tmp/origin"
+g() { git -C "$origin" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+git init -q -b agents "$origin"
+g config uploadpack.allowAnySHA1InWant true
+g config uploadpack.allowFilter true
+g commit -q --allow-empty -m first
+g branch dev && g branch stable
+g commit -q --allow-empty -m "on agents"
+older="$(g rev-parse HEAD)"
+g commit -q --allow-empty -m "agents tip"
+for b in dev stable; do g checkout -q "$b" && g commit -q --allow-empty -m "on $b"; done
+g checkout -q -b elsewhere && g commit -q --allow-empty -m outside
+outside="$(g rev-parse HEAD)"
+g checkout -q agents
+for rev in "$older" "$(g rev-parse agents)" "$(g rev-parse dev)" "$(g rev-parse stable)"; do
+	if bash "$on_branches" "$rev" "file://$origin" >"$tmp/out" 2>&1; then
+		ok "a commit passes: $(sed 's/^codetracer revision [0-9a-f]* //' "$tmp/out")"
+	else
+		fail "a commit on one of the branches passes" "$(cat "$tmp/out")"
+	fi
+done
+if git -C "$tmp" init -q --bare probe && git -C "$tmp/probe" fetch -q "file://$origin" "$outside" 2>"$tmp/err" &&
+	! bash "$on_branches" "$outside" "file://$origin" >"$tmp/out" 2>&1 && grep -q "is on none of codetracer's branches" "$tmp/out"; then
+	ok "a commit on none of them is refused, though the remote serves it"
+else
+	fail "a commit on none of them is refused, though the remote serves it" "$(cat "$tmp/err" "$tmp/out")"
+fi
+if ! bash "$on_branches" "$older" "file://$tmp/nowhere" >"$tmp/out" 2>&1 && grep -q "could not fetch codetracer's branches" "$tmp/out"; then
+	ok "with a remote that cannot be reached every commit is refused"
+else
+	fail "with a remote that cannot be reached every commit is refused" "$(cat "$tmp/out")"
+fi
+# A stand-in git notes what the fetch could take a credential or a setting from.
+real_git="$(command -v git)"
+mkdir -p "$tmp/gitbin"
+cat >"$tmp/gitbin/git" <<SH
+#!/usr/bin/env bash
+case " \$* " in *" fetch "*)
+	env | grep -E '^(GIT_|SSH_ASKPASS=|NETRC=|HOME=)' | sort >"$tmp/fetch-env"
+	case " \$* " in *" -c credential.helper= "*) echo "no helper" >>"$tmp/fetch-env" ;; esac
+	ls -A "\$HOME" | grep -E 'netrc|config\$' | grep -vx config >>"$tmp/fetch-env" ;;
+esac
+exec "$real_git" "\$@"
+SH
+chmod +x "$tmp/gitbin/git"
+rc=0
+env PATH="$tmp/gitbin:$PATH" GIT_ASKPASS=planted SSH_ASKPASS=planted NETRC=planted GIT_GRAFT_FILE=planted GIT_SSL_CAINFO=kept \
+	GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0=planted \
+	bash "$on_branches" "$older" "file://$origin" >"$tmp/out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && ! grep -qxF "HOME=$HOME" "$tmp/fetch-env" && [ "$(grep -v '^HOME=' "$tmp/fetch-env")" = "$(
+	cat <<'ENV'
+GIT_CONFIG_GLOBAL=/dev/null
+GIT_CONFIG_NOSYSTEM=1
+GIT_NO_LAZY_FETCH=1
+GIT_SSL_CAINFO=kept
+GIT_TERMINAL_PROMPT=0
+no helper
+ENV
+)" ]; then
+	ok "the fetch sees no credential and no git setting of the job's"
+else
+	fail "the fetch sees no credential and no git setting of the job's (rc $rc)" "$(cat "$tmp/out" "$tmp/fetch-env")"
+fi
+if grep -qxF 'remote="${2:-https://github.com/metacraft-labs/codetracer}"' "$on_branches" &&
+	[ "$(grep -E '^      rev: ' <<<"$resolve_job")" = '      rev: ${{ steps.rev.outputs.rev }}' ]; then
+	ok "it asks codetracer's own repository, and the job hands on the revision it checked"
+else
+	fail "it asks codetracer's own repository, and the job hands on the revision it checked"
+fi
+if ! bash "$on_branches" agents "file://$origin" >"$tmp/out" 2>&1 && ! bash "$on_branches" "" "file://$origin" >"$tmp/out" 2>&1; then
+	ok "a branch name or an empty revision is refused"
+else
+	fail "a branch name or an empty revision is refused" "$(cat "$tmp/out")"
 fi
 
 echo "== it runs every consumer the driver defines, against this checkout"

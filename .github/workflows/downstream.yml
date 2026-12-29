@@ -10,7 +10,7 @@
 #   resolves this repository as a sibling checkout or a pinned flake input, so
 #   without this workflow a breaking change here is first seen when a
 #   consumer's own CI next runs and moves its pin. This workflow holds a change
-#   against them before it reaches `dev`:
+#   against them before it reaches `dev`, on each push to `agents` and by hand:
 #
 #       ci/downstream/run-consumers.sh --ct-dir ../codetracer <consumer>
 #
@@ -18,6 +18,14 @@
 #   and why). It ends with a `TEST-COUNTS:` line and fails on any failed
 #   consumer, or one that ran no test (codetracer-specs
 #   Testing/Cross-Repo-CI-Integration.md, "trace-format-nim downstream lane").
+#
+# WHAT RUNS WHEN, AND WITH WHICH CREDENTIAL
+#   The `consumers` job runs on a push to `agents` and on a manual start from
+#   `agents`. It is the only job that sees the App key, and only its two token
+#   steps get it.
+#   Each token has `contents: read` on the private repositories the job reads,
+#   named there; public repositories need no entry. A pull request runs the
+#   `resolve` job alone, which has no secret.
 #
 # WORKSPACE LAYOUT
 #   This repository is the primary checkout ($GITHUB_WORKSPACE, at
@@ -55,7 +63,7 @@ name: Downstream
 
 on:
   push:
-    branches: [dev, stable]
+    branches: [agents]
   pull_request:
     branches: [dev, stable]
   workflow_dispatch:
@@ -63,7 +71,8 @@ on:
       codetracer_revision:
         description: >
           A codetracer commit (40 hex digits) to test against instead of the
-          one ci/downstream/repro.lock pins. Leave empty to use the lock.
+          one ci/downstream/repro.lock pins. It has to be on codetracer's
+          agents, dev or stable. Leave empty to use the lock.
         required: false
         default: ""
         type: string
@@ -108,9 +117,14 @@ jobs:
         env:
           INPUT_REV: ${{ github.event.inputs.codetracer_revision }}
         run: bash ci/downstream/codetracer-revision.sh "${INPUT_REV}" >>"${GITHUB_OUTPUT}"
+      - name: Refuse a revision that is on none of codetracer's branches
+        shell: bash
+        env:
+          CT_REV: ${{ steps.rev.outputs.rev }}
+        run: bash ci/downstream/codetracer-on-its-branches.sh "${CT_REV}"
 
   consumers:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.ref == 'refs/heads/agents' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     name: codetracer readers and Nim-writer recorders
     needs: resolve
     runs-on: [self-hosted, linux, x64] # CIP-5 nix job
@@ -161,12 +175,21 @@ jobs:
           } >>"${GITHUB_OUTPUT}"
 
       - name: Mint installation token for cross-repo sibling access
+        # A repository is added here and in the second token step below.
         id: ci_token
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: |
+            codetracer-native-backend
+            codetracer-native-recorder
+            codetracer-rr
+            codetracer-visual-replay
+            isonim-zgui
+            lldb-sys.rs
+          permission-contents: read
 
       - name: Checkout the commit under test (the workspace root)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -226,6 +249,10 @@ jobs:
             echo "::error::the codetracer revision under test predates provision-repro-lock-siblings' codetracer-dir input; move the pin forward."
             exit 1
           fi
+          if ! grep -q '^  gh-token:' "${CT_DIR}/.github/actions/provision-repro-lock-siblings/action.yml"; then
+            echo "::error::the codetracer revision under test predates provision-repro-lock-siblings' gh-token input; move the pin forward."
+            exit 1
+          fi
 
       - name: Resolve every sibling from codetracer's locks and homes
         id: resolve
@@ -249,10 +276,7 @@ jobs:
         with:
           env-flavor: nix
           gh-token: ${{ steps.ci_token.outputs.token }}
-          # The job outlives the token's hour; with the App's id and key the
-          # credential broker re-mints the Nix GitHub credential in place.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # Also the Git and Nix credential of the later steps, for its hour.
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           siblings: |
@@ -290,6 +314,40 @@ jobs:
           cp "${CT_DIR}/.github/actions/provision-repro-lock-siblings/action.yml" \
             "${GITHUB_WORKSPACE}/.tfn-downstream-actions/provision-repro-lock-siblings/action.yml"
 
+      - name: Realise codetracer's ci dev shell
+        # Before the second token is minted: on a cold runner this can take
+        # most of a token's hour, and the clone below enters this shell.
+        shell: bash
+        env:
+          CT_DIR: ${{ steps.plan.outputs.ct-dir }}
+        run: |
+          set -euo pipefail
+          cd "${CT_DIR}"
+          nix flake prefetch-inputs || echo "nix flake prefetch-inputs failed; inputs are fetched as the shell needs them"
+          for attempt in 1 2 3; do
+            nix develop .#ci --command true && break
+            [ "${attempt}" -lt 3 ] || exit 1
+            echo "attempt ${attempt} of 3 failed; the next one starts in $((attempt * 30)) s"
+            sleep $((attempt * 30))
+          done
+
+      - name: Mint the token for the sibling clones and the fetches after them
+        # Exception to the CI rule against two token steps: made right before the clone, reads six named repositories, the slow part is done before it.
+        id: clone_token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          repositories: |
+            codetracer-native-backend
+            codetracer-native-recorder
+            codetracer-rr
+            codetracer-visual-replay
+            isonim-zgui
+            lldb-sys.rs
+          permission-contents: read
+
       - name: Clone the public siblings from codetracer's locks
         # `exclude:` is what keeps THIS checkout in place: codetracer's
         # repro.lock pins codetracer-trace-format-nim too, and without it the
@@ -300,8 +358,7 @@ jobs:
           exclude: codetracer-trace-format-nim
           test-siblings: ${{ steps.resolve.outputs.test-siblings }}
           root-default-shell: "false"
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          gh-token: ${{ steps.clone_token.outputs.token }}
 
       - name: Confirm the commit under test is still the sibling
         shell: bash
@@ -333,6 +390,25 @@ jobs:
           bash ci/lib/build-quietly.sh "codetracer-native-recorder flake inputs" \
             bash "${CT_DIR}/ci/prefetch-ci-flake-inputs.sh" --ct-dir "${CT_DIR}" \
             "${PARENT}/codetracer-native-recorder:default"
+
+      - name: Fetch the native backend's Cargo dependencies, while the token is valid
+        # A later build finds them in Cargo's own cache. Cargo may write to the
+        # lock here; it is put back as it was. What this prints is kept on the
+        # runner.
+        uses: metacraft-labs/metacraft-github-actions/git-auth@dev
+        with:
+          gh-token: ${{ steps.clone_token.outputs.token }}
+          working-directory: ${{ github.workspace }}
+          run: |
+            quietly="${PWD}/ci/lib/build-quietly.sh"
+            cd "${{ steps.plan.outputs.ct-dir }}/../codetracer-native-backend"
+            bash "${quietly}" "codetracer-native-backend Cargo dependencies" \
+              nix develop '../codetracer?submodules=1#ci' --command bash -euc '
+                saved="$(mktemp)"
+                cp Cargo.lock "${saved}"
+                trap "cat \"${saved}\" >Cargo.lock; rm -f \"${saved}\"" EXIT
+                cargo fetch
+              '
 
       - name: Allow direnv in the freshly cloned siblings
         # Recipes in the native recorder and codetracer's db-backend build
