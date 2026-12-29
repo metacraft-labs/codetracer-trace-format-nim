@@ -904,7 +904,10 @@ proc closeCtfs*(c: var Ctfs): Result[void, string] {.discardable.} =
   c.inClose = true
   c.publish()
   c.inClose = false
-  var failure = if c.streamRefused: earlier else: c.ioFailure
+  # After a refusal the seal asked for no write, so the reason is the earlier
+  # one, unless the refusal came with the seal itself.
+  var failure = if c.ioFailure.len == 0 and c.streamRefused: earlier
+                else: c.ioFailure
   if failure.len == 0 and (c.dirtyBlocks.len > 0 or c.changedEntries().len > 0):
     failure = "the final seal left blocks or entries unwritten" &
       (if earlier.len > 0: " (earlier: " & earlier & ")" else: "")

@@ -599,6 +599,38 @@ proc test_streaming_caller_refuses_a_write() {.raises: [CatchableError].} =
     (if closed.isErr: closed.error else: "ok")
   echo "PASS: test_streaming_caller_refuses_a_write"
 
+proc test_streaming_caller_refuses_during_the_close() {.raises: [CatchableError].} =
+  ## The first refusal comes with one of the close's own writes: the close
+  ## still says which write it was and that it was refused.
+  let dir = createTempDir("ctfs_calls_", "")
+  defer: removeDir(dir)
+  for mode in [lpmHosted, lpmInGuest, lpmFileOnly]:
+    var refusals = 0
+    for nth in 1 .. 100:
+      let path = dir / ($mode & "-" & $nth & ".ct")
+      var caller = CallerFile(file: open(path, fmReadWrite))
+      var c = createCtfsStreaming(caller.file, path, 1024, livePage = mode,
+        calls = StreamFileCalls(context: addr caller, write: callerWrite,
+                                close: callerClose)).get()
+      var member = c.addFile("events.log").get()
+      c.writeToFile(member, newSeq[byte](3000)).get()
+      doAssert c.ioFailure == ""
+      let before = caller.writes
+      caller.refuseFrom = before + nth
+      let closed = c.closeCtfs()
+      doAssert caller.closes == 1
+      if caller.writes < caller.refuseFrom:
+        doAssert closed.isOk, "no write was refused: " & closed.error
+        break
+      inc refusals
+      doAssert caller.writes == caller.refuseFrom, "asked again after the refusal"
+      doAssert closed.isErr, "close said nothing about write " & $nth
+      doAssert "the write at offset " in closed.error and
+        closed.error.endsWith(" was refused"), $mode & ", write " & $nth &
+        " of the close: " & closed.error
+    doAssert refusals in 2 .. 99, $refusals & " writes in the close"
+  echo "PASS: test_streaming_caller_refuses_during_the_close"
+
 # Run all tests
 test_streaming_basic()
 test_streaming_multiple_files()
@@ -611,3 +643,4 @@ test_streaming_open_file_refusals()
 test_streaming_caller_supplies_the_calls()
 test_streaming_caller_write_fails_for_a_while()
 test_streaming_caller_refuses_a_write()
+test_streaming_caller_refuses_during_the_close()
