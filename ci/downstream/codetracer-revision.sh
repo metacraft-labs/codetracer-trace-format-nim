@@ -43,12 +43,15 @@ fi
 rev="" seen=0
 # The lock's `deps` array holds one `{ ... }` entry per pinned repository;
 # take the one whose name is exactly "codetracer" (not codetracer-<anything>).
+# The array is on one line or, as `repro lock refresh` writes it, one entry a
+# line with comments between them; the next line that starts at the margin is
+# past it.
 while IFS= read -r entry; do
 	if [[ "$entry" =~ (^|[^-a-z])name\ =\ \"codetracer\" ]]; then
 		seen=$((seen + 1))
 		if [[ "$entry" =~ revision\ =\ \"([^\"]*)\" ]]; then rev="${BASH_REMATCH[1]}"; fi
 	fi
-done < <(grep '^deps' "$lock" | tr '{' '\n')
+done < <(awk '/^deps = \[/ { p = 1; print; next } p && /^[^ \t#]/ { exit } p && !/^[ \t]*#/ { print }' "$lock" | tr '{' '\n')
 [ "$seen" -le 1 ] || err "$lock has $seen codetracer entries; refresh it with 'repro lock refresh .' in ci/downstream"
 [ -n "$rev" ] || err "$lock pins no codetracer revision; refresh it with 'repro lock refresh .' in ci/downstream"
 [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || err "$lock pins codetracer at '$rev', which is not a 40-hex revision"

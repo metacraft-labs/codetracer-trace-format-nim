@@ -53,7 +53,7 @@ RESOLVER="$ROOT/ci/downstream/codetracer-revision.sh"
 DRIVER="$ROOT/ci/downstream/run-consumers.sh"
 # The number of assertions this suite makes when every section runs. A
 # section that is deleted or short-circuited changes it, and the suite fails.
-EXPECTED_ASSERTIONS=63
+EXPECTED_ASSERTIONS=69
 
 pass=0 failn=0
 ok() {
@@ -360,20 +360,37 @@ for bad in dev main agents v1.0.0 0123456 "${sha^^}" "$sha " "-$sha"; do
 	fi
 done
 entry() { printf '{ name = "%s", coord_kind = "vcs", url = "https://github.com/metacraft-labs/%s", revision = "%s", integrity = "", version = "", visibility = "public", participation = "", depends = "", tags = "" }' "$1" "$1" "$2"; }
-mklock() { printf 'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\ndeps = [%s]\n' "$1" >"$tmp/lock"; }
+# The two layouts a lock's `deps` array has: all entries on one line, or one
+# entry a line with comments between them. mklock takes one entry an argument.
+mklock() {
+	printf 'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\n'
+	if [ "$layout" = one-line ]; then
+		local IFS=,
+		printf 'deps = [%s]\n' "$*"
+	else
+		printf 'deps = [\n'
+		printf '  # was [{ name = "codetracer", revision = "not an entry" }]\n  %s,\n' "$@"
+		printf ']\n'
+	fi
+	printf '\n[after]\nother = [%s]\n' "$(entry codetracer "$sha")"
+} >"$tmp/lock"
 resolve_fixture() { TFN_DOWNSTREAM_LOCK="$tmp/lock" bash "$RESOLVER" "" 2>/dev/null; }
-mklock "$(entry codetracer-ruby-recorder "$sha"), $(entry codetracer "$sha")"
-if [ "$(resolve_fixture)" = "rev=$sha" ]; then
-	ok "the lock's exact 'codetracer' entry is read, not a codetracer-* one"
-else
-	fail "the lock's exact 'codetracer' entry is read"
-fi
-mklock "$(entry codetracer-ruby-recorder "$sha")"
-if resolve_fixture >/dev/null; then fail "a lock with no codetracer entry is refused"; else ok "a lock with no codetracer entry is refused"; fi
-mklock "$(entry codetracer dev)"
-if resolve_fixture >/dev/null; then fail "a lock pinning codetracer at a branch is refused"; else ok "a lock pinning codetracer at a branch is refused"; fi
-mklock "$(entry codetracer "$sha"), $(entry codetracer "${sha%7}8")"
-if resolve_fixture >/dev/null; then fail "a lock with two codetracer entries is refused"; else ok "a lock with two codetracer entries is refused"; fi
+for layout in one-line one-entry-a-line; do
+	mklock "$(entry codetracer-ruby-recorder "$sha")" "$(entry codetracer "$sha")"
+	if [ "$(resolve_fixture)" = "rev=$sha" ]; then
+		ok "the lock's exact 'codetracer' entry is read, not a codetracer-* one ($layout)"
+	else
+		fail "the lock's exact 'codetracer' entry is read ($layout)"
+	fi
+	mklock "$(entry codetracer-ruby-recorder "$sha")"
+	if resolve_fixture >/dev/null; then fail "a lock with no codetracer entry is refused ($layout)"; else ok "a lock with no codetracer entry is refused ($layout)"; fi
+	mklock
+	if resolve_fixture >/dev/null; then fail "an empty deps array is refused, whatever follows it ($layout)"; else ok "an empty deps array is refused, whatever follows it ($layout)"; fi
+	mklock "$(entry codetracer dev)"
+	if resolve_fixture >/dev/null; then fail "a lock pinning codetracer at a branch is refused ($layout)"; else ok "a lock pinning codetracer at a branch is refused ($layout)"; fi
+	mklock "$(entry codetracer "$sha")" "$(entry codetracer "${sha%7}8")"
+	if resolve_fixture >/dev/null; then fail "a lock with two codetracer entries is refused ($layout)"; else ok "a lock with two codetracer entries is refused ($layout)"; fi
+done
 rm -f "$tmp/lock"
 if resolve_fixture >/dev/null; then fail "a missing lock is refused"; else ok "a missing lock is refused"; fi
 
