@@ -151,6 +151,21 @@ type
   PageIdentity* = array[32, byte]
     ## A container file's identity (§6, "Identity"), packed as 32 bytes.
 
+  SharedPage* = enum
+    ## What became of the caller's mapping of a shared memory object.
+    spMapped
+    spExists   ## asked for a new one, and the name is taken
+    spNone     ## there is none, and the container does without a live page:
+               ## its readers follow the file alone (`lpmFileOnly`)
+  SharePage* = proc (context: pointer, name: cstring, create: bool,
+                     base: var pointer, size: var int): SharedPage {.nimcall,
+                     gcsafe, raises: [].}
+    ## Maps the shared memory object `name` for reading and writing; it is a
+    ## name for `shm_open` (on Android a path). `create`: a new one, `size`
+    ## bytes long, which must not exist yet. Otherwise the one that exists,
+    ## whole, and `size` is set. The library unmaps it. Not used on Windows,
+    ## where the page is no such object.
+
   PageView* = object
     ## A mapped page, or a buffer laid out as one (a test's simulated page).
     base*: pointer
@@ -581,7 +596,7 @@ else:
 proc putU64(id: var PageIdentity, at: int, v: uint64) =
   for i in 0 ..< 8: id[at + i] = byte((v shr (8 * i)) and 0xff)
 
-proc fileIdentity*(f: File): Result[PageIdentity, string] =
+proc fileIdentity*(handle: FileHandle): Result[PageIdentity, string] =
   ## The identity of an open container file (§6, "Identity"):
   ## Windows `VolumeSerialNumber` as `u64`, the 16-byte `FileId`, 8 zero bytes;
   ## Linux `st_dev`, `st_ino`, `stx_btime.tv_sec`, `stx_btime.tv_nsec` as `u32`
@@ -590,14 +605,14 @@ proc fileIdentity*(f: File): Result[PageIdentity, string] =
   var id: PageIdentity
   when defined(windows):
     var info: array[24, byte]
-    let h = int(getOsFileHandle(f))
+    let h = handle
     if getFileInformationByHandleEx(h, FileIdInfoClass, addr info[0],
         uint32(info.len)) == 0:
       return err("GetFileInformationByHandleEx(FileIdInfo) failed")
     for i in 0 ..< 24: id[i] = info[i]
   elif defined(macosx):
     var st: array[144, byte]
-    if c_fstat(getFileHandle(f), addr st[0]) != 0:
+    if c_fstat(handle, addr st[0]) != 0:
       return err("fstat failed")
     var dev: int32
     var ino, bsec, bnsec: uint64
@@ -611,14 +626,14 @@ proc fileIdentity*(f: File): Result[PageIdentity, string] =
     id.putU64(24, bnsec and 0xFFFF_FFFF'u64)
   else:
     var st: Stat
-    if fstat(getFileHandle(f), st) != 0:
+    if fstat(handle, st) != 0:
       return err("fstat failed")
     id.putU64(0, uint64(st.st_dev))
     id.putU64(8, uint64(st.st_ino))
     when SysStatx > 0:
       var sx: array[256, byte]
       let empty: cstring = ""
-      let rc = c_syscall(clong(SysStatx), cint(getFileHandle(f)), empty,
+      let rc = c_syscall(clong(SysStatx), cint(handle), empty,
         cint(0x1000), cuint(0x800), addr sx[0])
       if rc == 0:
         var mask: uint32
@@ -631,6 +646,11 @@ proc fileIdentity*(f: File): Result[PageIdentity, string] =
           id.putU64(16, cast[uint64](sec))
           id.putU64(24, uint64(nsec))
   ok(id)
+
+proc fileIdentity*(f: File): Result[PageIdentity, string] =
+  ## The same for an open `File`.
+  when defined(windows): fileIdentity(FileHandle(getOsFileHandle(f)))
+  else: fileIdentity(getFileHandle(f))
 
 proc pageName*(id: PageIdentity): string =
   ## `ctfs.` and the first 24 lowercase hexadecimal digits of SHA-256 over the
@@ -698,7 +718,7 @@ else:
   proc shm_unlink(name: cstring): cint {.importc, header: "<sys/mman.h>".}
   proc shmPath(name: string): string = "/" & name
 
-type ShmOpen = enum soCreated, soExists, soFailed
+type ShmOpen = enum soCreated, soExists, soFailed, soNone
 
 proc shmCreate(name: string, capacity: int, view: var PageView,
                handle: var int, why: var string): ShmOpen =
@@ -1186,11 +1206,37 @@ proc clearUsed(v: PageView, slotsOff: int) =
     v.storeRelaxed(off, 0)
     off += 8
 
-proc createLivePage*(f: File, rootEntries: int,
-                     capacity: int = DefaultPageCapacity,
-                     containerName = "",
-                     mode: LivePageMode = lpmHosted): Result[LivePage, string] =
-  ## Create the page of the container open as `f` (§6, "Lifetime",
+proc create(share: SharePage, context: pointer, name: string, capacity: int,
+            view: var PageView, handle: var int, why: var string): ShmOpen =
+  ## The page's new object, by the caller's `share` or the library.
+  when not defined(windows):
+    if share != nil:
+      var size = capacity
+      return case share(context, cstring(shmPath(name)), true, view.base, size)
+        of spMapped:
+          view.len = capacity
+          soCreated
+        of spExists: soExists
+        of spNone: soNone
+  shmCreate(name, capacity, view, handle, why)
+
+proc open(share: SharePage, context: pointer, name: string, view: var PageView,
+          handle: var int): ShmOpen =
+  ## The page's object that exists already, the same way.
+  when not defined(windows):
+    if share != nil:
+      if share(context, cstring(shmPath(name)), false, view.base,
+               view.len) != spMapped: return soNone
+      if view.len >= 4096: return soExists
+      shmUnmap(view, 0)
+      return soNone
+  if shmOpen(name, true, view, handle): soExists else: soFailed
+
+proc createLivePage*(id: PageIdentity, rootEntries: int, capacity: int,
+                     containerName: string, mode: LivePageMode,
+                     share: SharePage = nil,
+                     context: pointer = nil): Result[LivePage, string] =
+  ## Create the page of the container whose file is `id` (§6, "Lifetime",
   ## "Creation"): exclusively. An existing object of the same name is opened
   ## and inspected first; if every writer it names is dead it is marked
   ## abandoned and replaced, otherwise creation fails, naming the container.
@@ -1202,11 +1248,13 @@ proc createLivePage*(f: File, rootEntries: int,
   ## into the operating system an in-guest page needs is made here, at
   ## creation; after this returns it is touched only by memory stores and
   ## clock reads inside the seals, and at close.
+  ##
+  ## `share`: the caller's way to create and open the object, or nil. When it
+  ## gives none the page is nil, and that is no failure: the container is one
+  ## without a page.
   if mode == lpmFileOnly:
     return err("createLivePage: lpmFileOnly has no page")
   let what = if containerName.len > 0: containerName else: "the container"
-  let id = ? fileIdentity(f).mapErr(proc (e: string): string =
-    "live coordination page of " & what & ": " & e)
   let name = pageName(id)
   # A page this process hosts for the same file belongs to a container this
   # process created on the file and never closed; creating a container on the
@@ -1230,7 +1278,8 @@ proc createLivePage*(f: File, rootEntries: int,
   var why = ""
   var handle = 0
   var view: PageView
-  case shmCreate(name, capacity, view, handle, why)
+  case share.create(context, name, capacity, view, handle, why)
+  of soNone: return ok(LivePage(nil))
   of soCreated:
     p.view = view
     when defined(windows): p.handle = handle
@@ -1241,7 +1290,10 @@ proc createLivePage*(f: File, rootEntries: int,
   of soExists:
     var old: PageView
     var oh = 0
-    if not shmOpen(name, true, old, oh):
+    case share.open(context, name, old, oh)
+    of soNone: return ok(LivePage(nil))
+    of soExists: discard
+    else:
       return err("live coordination page " & name & " of " & what &
         " exists and cannot be opened to inspect it")
     if liveWriters(old).len > 0:
@@ -1263,7 +1315,8 @@ proc createLivePage*(f: File, rootEntries: int,
     else:
       shmUnmap(old, oh)
       shmUnlink(name)
-      case shmCreate(name, capacity, view, handle, why)
+      case share.create(context, name, capacity, view, handle, why)
+      of soNone: return ok(LivePage(nil))
       of soCreated:
         p.view = view
         p.owner = true
@@ -1276,6 +1329,18 @@ proc createLivePage*(f: File, rootEntries: int,
   p.startHeartbeatFor(mode)
   hostedPages.add p
   ok(p)
+
+proc createLivePage*(f: File, rootEntries: int,
+                     capacity: int = DefaultPageCapacity,
+                     containerName = "",
+                     mode: LivePageMode = lpmHosted): Result[LivePage, string] =
+  ## The page of the container open as `f`, made by the library's own calls.
+  if mode == lpmFileOnly:
+    return err("createLivePage: lpmFileOnly has no page")
+  let id = ? fileIdentity(f).mapErr(proc (e: string): string =
+    "live coordination page of " &
+      (if containerName.len > 0: containerName else: "the container") & ": " & e)
+  createLivePage(id, rootEntries, capacity, containerName, mode)
 
 proc closeLivePage*(p: LivePage) =
   ## §6, "Close": the final seal is the caller's (every in-place word written

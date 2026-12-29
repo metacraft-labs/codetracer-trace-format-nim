@@ -17,6 +17,28 @@ import results
 import ./types
 import ./os_io
 
+proc writeStream(c: var Ctfs, offset: int64, data: pointer, len: int): bool =
+  ## One positioned write to the streaming file, by the library or by the
+  ## caller's `write`. The first failure is kept in `ioFailure`. A write the
+  ## caller refused is the last one asked for.
+  if c.streamCalls.write != nil:
+    if c.streamRefused:
+      return false
+    let outcome = c.streamCalls.write(c.streamCalls.context, offset, data, len)
+    if outcome == swDone:
+      return true
+    c.streamRefused = outcome == swRefused
+    if c.ioFailure.len == 0:
+      c.ioFailure = "the write at offset " & $offset &
+        (if c.streamRefused: " was refused" else: " failed")
+    return false
+  let r = writeAtOs(c.streamFile, offset, data, len)
+  if r.isErr:
+    if c.ioFailure.len == 0:
+      c.ioFailure = r.error
+    return false
+  true
+
 proc handToOs*(c: var Ctfs, offset: int, size: int): bool =
   ## Hand `size` bytes of the image at `offset` to the operating system, in
   ## one positioned write (`os_io.nim`); every byte a streaming container
@@ -27,12 +49,7 @@ proc handToOs*(c: var Ctfs, offset: int, size: int): bool =
     return true
   if c.writeTap != nil:
     c.writeTap(int64(offset), c.data.toOpenArray(offset, offset + size - 1))
-  let r = writeAtOs(c.streamFile, int64(offset), addr c.data[offset], size)
-  if r.isErr:
-    if c.ioFailure.len == 0:
-      c.ioFailure = r.error
-    return false
-  true
+  c.writeStream(int64(offset), addr c.data[offset], size)
 
 proc handBytesToOs*(c: var Ctfs, offset: int, bytes: openArray[byte]): bool =
   ## Hand `bytes` to the operating system at image offset `offset`, in one
@@ -42,12 +59,7 @@ proc handBytesToOs*(c: var Ctfs, offset: int, bytes: openArray[byte]): bool =
     return true
   if c.writeTap != nil:
     c.writeTap(int64(offset), bytes)
-  let r = writeAtOs(c.streamFile, int64(offset), unsafeAddr bytes[0], bytes.len)
-  if r.isErr:
-    if c.ioFailure.len == 0:
-      c.ioFailure = r.error
-    return false
-  true
+  c.writeStream(int64(offset), unsafeAddr bytes[0], bytes.len)
 
 proc markDirty*(c: var Ctfs, offset: int, size: int) =
   if size <= 0:

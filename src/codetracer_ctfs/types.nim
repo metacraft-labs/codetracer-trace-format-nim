@@ -131,6 +131,34 @@ type
     ## Called with every write a streaming container hands the operating
     ## system, before it is made (`Ctfs.writeTap`).
 
+  StreamWrite* = enum
+    ## What became of a write the caller makes for the container.
+    swDone     ## all of it was handed to the operating system
+    swFailed   ## it wasn't, and may be tried again, like the library's own
+               ## write to a full disk
+    swRefused  ## it wasn't, and the container must ask for no other one
+
+  StreamFileCalls* = object
+    ## A streaming container's file as the calls its caller makes on it
+    ## (`createCtfsStreaming` from calls). The library has no handle of the
+    ## file and never opens it by name. `share` may be left out.
+    context*: pointer
+      ## Handed to each. It must stay valid until the container is closed.
+    write*: proc (context: pointer, offset: int64, data: pointer,
+                  len: int): StreamWrite {.nimcall, gcsafe, raises: [].}
+      ## Writes `len` bytes at `data` to the file at `offset`: all of them, in
+      ## the order of the calls, handed to the operating system when it
+      ## returns (`ctfs-container.md` §6). The close reports a write that
+      ## stayed undone.
+    close*: proc (context: pointer): bool {.nimcall, gcsafe, raises: [].}
+      ## Called once, when the container is closed or could not be created.
+    identity*: proc (context: pointer, id: var PageIdentity,
+                     size: var int64): bool {.nimcall, gcsafe, raises: [].}
+      ## The file's identity (`fileIdentity`) and its size, read once, during
+      ## the creation. False: they can't be read, and the creation fails.
+    share*: SharePage
+      ## The live page's object. Nil: the library's own calls.
+
   SealItemKind* = enum
     ## The structural item kinds of `CTFS-Binary-Format.md` §2.15.4.
     sikEntry    ## a root entry
@@ -223,6 +251,10 @@ type
       ## The root region as the file last received it. A publication writes
       ## the entries that differ from it, each in one write, and never the
       ## header again (`ctfs-container.md` §6, "Root publication").
+    streamCalls*: StreamFileCalls
+      ## The caller's write and close, or empty: the library's own.
+    streamRefused*: bool
+      ## The caller's write refused one: nothing more is written.
     writeTap*: WriteTap
       ## A test seam: called with every write the container hands the
       ## operating system, in order, before it is made.
