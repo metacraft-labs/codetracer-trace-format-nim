@@ -99,7 +99,7 @@ jobs:
     outputs:
       rev: ${{ steps.rev.outputs.rev }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
       - name: Read the codetracer pin
@@ -162,14 +162,14 @@ jobs:
 
       - name: Mint installation token for cross-repo sibling access
         id: ci_token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
       - name: Checkout the commit under test (the workspace root)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
 
@@ -255,8 +255,6 @@ jobs:
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
-          attic-cache: ${{ vars.ATTIC_CACHE }}
           siblings: |
             codetracer-trace-format-nim
             ${{ steps.resolve.outputs.private }}
@@ -328,10 +326,13 @@ jobs:
           bash "${CT_DIR}/ci/prefetch-ci-flake-inputs.sh" --ct-dir "${CT_DIR}" \
             "${CT_DIR}:ci" \
             "${GITHUB_WORKSPACE}:default" \
-            "${PARENT}/codetracer-native-recorder:default" \
             "${PARENT}/codetracer-ruby-recorder:default" \
             "${PARENT}/codetracer-python-recorder:default" \
             "${PARENT}/codetracer-polkavm-recorder:default"
+          # What this prints is kept on the runner, as its consumer's output is.
+          bash ci/lib/build-quietly.sh "codetracer-native-recorder flake inputs" \
+            bash "${CT_DIR}/ci/prefetch-ci-flake-inputs.sh" --ct-dir "${CT_DIR}" \
+            "${PARENT}/codetracer-native-recorder:default"
 
       - name: Allow direnv in the freshly cloned siblings
         # Recipes in the native recorder and codetracer's db-backend build
@@ -353,12 +354,19 @@ jobs:
 
       # One step per consumer, each run whatever happened to the previous one,
       # so one red consumer does not hide the others. Each ends with a
-      # TEST-COUNTS line and fails on a failure or on zero tests.
+      # TEST-COUNTS line and fails on a failure or on zero tests. The
+      # resolver's answer tells the driver which consumers read only public
+      # repositories; every other one, an unknown one included, is reported
+      # by name, result, exit status and duration, and its output stays on
+      # the runner (ci/downstream/run-consumers.sh, "PRIVATE CONSUMERS").
       - name: codetracer-readers
         if: success() || failure()
         shell: bash
         env:
           CT_DIR: ${{ steps.plan.outputs.ct-dir }}
+          TFN_DOWNSTREAM_RESOLVED: ${{ steps.resolve.outcome }}
+          TFN_DOWNSTREAM_PLANNED: ${{ steps.plan.outputs.siblings }}
+          TFN_DOWNSTREAM_PRIVATE: ${{ steps.resolve.outputs.private }}
         run: bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-readers
 
       - name: codetracer-native-recorder
@@ -366,6 +374,9 @@ jobs:
         shell: bash
         env:
           CT_DIR: ${{ steps.plan.outputs.ct-dir }}
+          TFN_DOWNSTREAM_RESOLVED: ${{ steps.resolve.outcome }}
+          TFN_DOWNSTREAM_PLANNED: ${{ steps.plan.outputs.siblings }}
+          TFN_DOWNSTREAM_PRIVATE: ${{ steps.resolve.outputs.private }}
         run: bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-native-recorder
 
       - name: codetracer-ruby-recorder
@@ -373,6 +384,9 @@ jobs:
         shell: bash
         env:
           CT_DIR: ${{ steps.plan.outputs.ct-dir }}
+          TFN_DOWNSTREAM_RESOLVED: ${{ steps.resolve.outcome }}
+          TFN_DOWNSTREAM_PLANNED: ${{ steps.plan.outputs.siblings }}
+          TFN_DOWNSTREAM_PRIVATE: ${{ steps.resolve.outputs.private }}
         run: bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-ruby-recorder
 
       - name: codetracer-python-recorder
@@ -380,6 +394,9 @@ jobs:
         shell: bash
         env:
           CT_DIR: ${{ steps.plan.outputs.ct-dir }}
+          TFN_DOWNSTREAM_RESOLVED: ${{ steps.resolve.outcome }}
+          TFN_DOWNSTREAM_PLANNED: ${{ steps.plan.outputs.siblings }}
+          TFN_DOWNSTREAM_PRIVATE: ${{ steps.resolve.outputs.private }}
         run: bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-python-recorder
 
       - name: codetracer-polkavm-recorder
@@ -387,13 +404,19 @@ jobs:
         shell: bash
         env:
           CT_DIR: ${{ steps.plan.outputs.ct-dir }}
+          TFN_DOWNSTREAM_RESOLVED: ${{ steps.resolve.outcome }}
+          TFN_DOWNSTREAM_PLANNED: ${{ steps.plan.outputs.siblings }}
+          TFN_DOWNSTREAM_PRIVATE: ${{ steps.resolve.outputs.private }}
         run: bash ci/downstream/run-consumers.sh --ct-dir "${CT_DIR}" codetracer-polkavm-recorder
 
+      # Only what the driver put in public/: the public consumers' logs,
+      # ct-print's build log and the summary. Never the nimcache or a
+      # withheld consumer's output.
       - name: Upload the consumer logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: downstream-consumer-logs
-          path: ${{ github.workspace }}/build/downstream-logs/
+          path: ${{ github.workspace }}/build/downstream-logs/public/
           retention-days: 14
           if-no-files-found: ignore

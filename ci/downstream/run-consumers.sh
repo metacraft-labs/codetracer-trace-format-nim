@@ -79,9 +79,32 @@
 #
 # Environment:
 #   TFN_DOWNSTREAM_LOG_DIR   where the per-consumer logs go
-#                            (default: <this checkout>/build/downstream-logs)
+#                            (default: <this checkout>/build/downstream-logs);
+#                            what may be uploaded is in its public/ folder
 #   TFN_DOWNSTREAM_DRY_RUN=1 check the layout and print the plan, run nothing
 #                            (tests/test_downstream_lane.sh uses it)
+#   TFN_DOWNSTREAM_RESOLVED  `success` when codetracer's sibling resolver ran
+#   TFN_DOWNSTREAM_PLANNED   the repositories it classified, one per line
+#   TFN_DOWNSTREAM_PRIVATE   its `private` answer, `name=rev` per line
+#
+# PRIVATE CONSUMERS. A consumer that reads a private repository, or one not
+# known to be public, is run through ci/lib/build-quietly.sh (taken unchanged
+# from metacraft-labs/codetracer, ci/lib/build-quietly.sh): the job log gets
+# one line with its name, pass or fail, the exit status and the duration,
+# then the `CONSUMER` line with its test count. Everything it printed stays
+# on the runner, in a folder only its user can read
+# (~/.local/state/codetracer-build-output/<run>-<attempt>-<job>/, removed once
+# untouched for seven days; the helper says where else when that cannot be
+# made). The consumer gets no step summary, output or environment file of the
+# workflow's to write to. The driver's own notes on it (its counts, the native
+# recorder's ledger) are in .withheld-notes/ under the log folder, mode 0700,
+# never uploaded, and removed when the driver ends, or by its next run if it
+# was killed. A repository is known to be public
+# only when the resolver ran (TFN_DOWNSTREAM_RESOLVED=success), gave a
+# well-formed private list, planned the repository and did not name it private,
+# and it is not in ALWAYS_PRIVATE; codetracer itself is the public root the resolver
+# skips. Public consumers keep their full log, in the job log and in public/.
+# tests/test_downstream_private_output.sh holds all of it.
 set -uo pipefail
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -119,9 +142,17 @@ die() {
 	exit 2
 }
 
-ct_dir="" wanted=()
+ct_dir="" wanted=() withheld="" withheld_counts=""
 while [ "$#" -gt 0 ]; do
 	case "$1" in
+	--withheld-run)
+		# Internal: one consumer, everything it prints on stdout (which
+		# build-quietly.sh keeps), its count lines into the named file.
+		[ "$#" -ge 3 ] || usage
+		withheld="$2" withheld_counts="$3"
+		wanted+=("$2")
+		shift 3
+		;;
 	--ct-dir)
 		[ "$#" -ge 2 ] || usage
 		ct_dir="$2"
@@ -172,10 +203,12 @@ done
 [ "${#missing[@]}" -eq 0 ] || die "missing sibling(s) beside codetracer: ${missing[*]}"
 
 log_dir="${TFN_DOWNSTREAM_LOG_DIR:-$SELF/build/downstream-logs}"
-mkdir -p "$log_dir"
+public_dir="$log_dir/public"
+mkdir -p "$log_dir" "$public_dir"
 
-echo "codetracer-trace-format-nim under test: $SELF @ $(git -C "$SELF" rev-parse HEAD 2>/dev/null || echo unknown)"
+[ -n "$withheld" ] || echo "codetracer-trace-format-nim under test: $SELF @ $(git -C "$SELF" rev-parse HEAD 2>/dev/null || echo unknown)"
 for c in "${wanted[@]}"; do
+	[ -z "$withheld" ] || break
 	for n in $(consumer_needs "$c"); do
 		echo "  $c reads $n @ $(git -C "$parent/$n" rev-parse HEAD 2>/dev/null || echo unknown)"
 	done
@@ -184,6 +217,10 @@ if [ "${TFN_DOWNSTREAM_DRY_RUN:-0}" = 1 ]; then
 	echo "run-consumers: dry run, nothing executed"
 	exit 0
 fi
+
+private_dir="$log_dir/.withheld-notes"
+(umask 077 && mkdir -p "$private_dir") && chmod 700 "$private_dir" || die "cannot make $private_dir"
+[ -n "$withheld" ] || trap 'rm -rf "$private_dir"' EXIT
 
 # The environment every consumer runs under, applied INSIDE its dev shell so
 # the shell cannot replace it: this checkout's writer for the Rust adapter
@@ -248,7 +285,7 @@ run_consumer() { # $1 = consumer, $2 = log file; returns the consumer's status
 		# tests that are red at the pinned recorder for a reason in the
 		# recorder (ci/downstream/native-recorder-expected-failures.tsv); each
 		# row stays held to its failure signature.
-		local baseline="$log_dir/native-recorder-baseline.tsv"
+		local baseline="$private_dir/native-recorder-baseline.tsv"
 		cat "$parent/$c/tests/gate-expected-failures.tsv" "$SELF/ci/downstream/native-recorder-expected-failures.tsv" >"$baseline" || return 2
 		in_shell "$parent/$c" . "just build-ct-mcr; scripts/run-all-nim-tests.sh --baseline '$baseline' ct_recorder ct_trace_store"
 		;;
@@ -273,9 +310,56 @@ count_consumer() { # $1 = consumer, $2 = log file
 	codetracer-polkavm-recorder) count_cargo "$2" ;;
 	esac
 }
+# The part of a line any count_* above reads, and no more of it, so a withheld
+# consumer can be counted from these parts alone.
+COUNT_LINES='test result: [a-zA-Z]+\. [0-9]+ passed|Summary \[[^]]*\] +[0-9]+ tests? run|[0-9]+ passed|^[0-9]+ runs, |^NIM-LANE-COUNTS:.* case-ok=[0-9]+|^planned +[0-9]+ +total +[0-9]+ +pass +[0-9]+'
 
-if ! build_ct_print >"$log_dir/ct-print.log" 2>&1; then
-	cat "$log_dir/ct-print.log"
+# Repositories that are private whatever the resolver answers: it says where a
+# repository is pinned, which a move of codetracer's pins can change.
+ALWAYS_PRIVATE=(codetracer-native-recorder codetracer-native-backend codetracer-visual-replay)
+
+# public: the resolver ran, its private answer is a well-formed, non-empty list
+# (this lane always plans private siblings, so an empty one is no answer), and
+# it planned every repository the consumer reads without answering it as
+# private. Anything else, unknown included, is private. No pipelines: a tool
+# that fails must not read as "not in the list".
+consumer_is_public() { # $1 = consumer
+	[ "${TFN_DOWNSTREAM_RESOLVED:-}" = success ] || return 1
+	local line n planned=" " private=" ${ALWAYS_PRIVATE[*]} " answered=0
+	while IFS= read -r line || [ -n "$line" ]; do
+		line="${line//[[:space:]]/}"
+		[ -n "$line" ] || continue
+		[[ "$line" =~ ^[a-z0-9._-]+=[0-9a-f]{40}$ ]] || return 1
+		private+="${line%%=*} "
+		answered=1
+	done <<<"${TFN_DOWNSTREAM_PRIVATE:-}"
+	[ "$answered" -eq 1 ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		planned+="${line//[[:space:]]/} "
+	done <<<"${TFN_DOWNSTREAM_PLANNED:-}"
+	for n in $(consumer_needs "$1"); do
+		[ "$n" != codetracer ] || continue
+		[[ "$planned" == *" $n "* ]] || return 1
+		[[ "$private" != *" $n "* ]] || return 1
+	done
+	return 0
+}
+
+if [ -n "$withheld" ]; then
+	# stdout is build-quietly.sh's file; the counts go to their own file, which
+	# is never uploaded and is removed once read. What a workflow step can
+	# publish through a file is out of the consumer's reach.
+	for v in GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE; do
+		[ -z "${!v:-}" ] || export "$v=/dev/null"
+	done
+	exec 3>&1
+	(umask 077 && : >"$withheld_counts") || exit 2
+	run_consumer "$withheld" 2>&1 | tee -a /dev/fd/3 | { grep -aoE "$COUNT_LINES" >"$withheld_counts" || true; }
+	exit "${PIPESTATUS[0]}"
+fi
+
+if ! build_ct_print >"$public_dir/ct-print.log" 2>&1; then
+	cat "$public_dir/ct-print.log"
 	echo "CONSUMER ct-print: FAIL (could not build ct-print from this checkout; see above)"
 	echo "TEST-COUNTS: consumers=${#wanted[@]} passed=0 failed=${#wanted[@]} tests=0"
 	exit 1
@@ -283,11 +367,21 @@ fi
 
 passed=0 failed=0 total=0 results=()
 for c in "${wanted[@]}"; do
-	log="$log_dir/$c.log"
-	echo "== $c (log: $log)"
-	run_consumer "$c" "$log" 2>&1 | tee "$log"
-	status="${PIPESTATUS[0]}"
-	n="$(count_consumer "$c" "$log")"
+	if consumer_is_public "$c"; then
+		log="$public_dir/$c.log"
+		echo "== $c (log: $log)"
+		run_consumer "$c" "$log" 2>&1 | tee "$log"
+		status="${PIPESTATUS[0]}"
+		n="$(count_consumer "$c" "$log")"
+	else
+		counts="$private_dir/$c.counts"
+		echo "== $c (output withheld: it reads a repository not known to be public)"
+		bash "$SELF/ci/lib/build-quietly.sh" "$c" \
+			bash "$SELF/ci/downstream/run-consumers.sh" --ct-dir "$ct_dir" --withheld-run "$c" "$counts"
+		status=$?
+		n="$(count_consumer "$c" "$counts" 2>/dev/null)"
+		rm -f "$counts"
+	fi
 	n="${n:-0}"
 	total=$((total + n))
 	if [ "$status" -eq 0 ] && [ "$n" -gt 0 ]; then
@@ -302,6 +396,6 @@ for c in "${wanted[@]}"; do
 	fi
 done
 
-printf '%s\n' "${results[@]}"
-echo "TEST-COUNTS: consumers=${#wanted[@]} passed=$passed failed=$failed tests=$total"
+printf '%s\n' "${results[@]}" | tee "$public_dir/summary.txt"
+echo "TEST-COUNTS: consumers=${#wanted[@]} passed=$passed failed=$failed tests=$total" | tee -a "$public_dir/summary.txt"
 [ "$failed" -eq 0 ]

@@ -379,7 +379,7 @@ echo "== the driver's verdict: a failed consumer, or one that ran no test, fails
 # links a COPY of this checkout that has one.
 mkdir -p "$tmp/bin" "$tmp/verdict"
 mkdir -p "$tmp/self/ci"
-cp -R "$ROOT/ci/downstream" "$tmp/self/ci/"
+cp -R "$ROOT/ci/downstream" "$ROOT/ci/lib" "$tmp/self/ci/"
 : >"$tmp/self/ct-print"
 chmod +x "$tmp/self/ct-print"
 mkdir -p "$tmp/verdict/codetracer" "$tmp/verdict/codetracer-polkavm-recorder" "$tmp/verdict/codetracer-trace-format"
@@ -387,7 +387,8 @@ ln -s "$tmp/self" "$tmp/verdict/codetracer-trace-format-nim"
 verdict() { # $1 = shell body of the stand-in for consumer commands
 	printf '#!/bin/sh\ncase "$*" in *buildCtPrint*) exit 0 ;; esac\n%s\n' "$1" >"$tmp/bin/nix"
 	chmod +x "$tmp/bin/nix"
-	PATH="$tmp/bin:$PATH" TFN_DOWNSTREAM_LOG_DIR="$tmp/vlogs" \
+	# HOME, RUNNER_TEMP and TMPDIR: where a withheld consumer's output is kept.
+	PATH="$tmp/bin:$PATH" HOME="$tmp" RUNNER_TEMP="$tmp" TMPDIR="$tmp" TFN_DOWNSTREAM_LOG_DIR="$tmp/vlogs" \
 		bash "$tmp/self/ci/downstream/run-consumers.sh" --ct-dir "$tmp/verdict/codetracer" codetracer-polkavm-recorder >"$tmp/out" 2>&1
 }
 if verdict 'echo "test result: FAILED. 3 passed; 1 failed"; exit 101'; then

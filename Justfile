@@ -52,10 +52,13 @@ test:
 # branches, pins codetracer only by `ci/downstream/repro.lock` or a 40-hex
 # dispatch input, runs every consumer `ci/downstream/run-consumers.sh` defines
 # and never lets provisioning reset this checkout; the resolver and the
-# driver's swap guard refuse what they must. A shell suite, so the graph does
-# not model it, like the controls below.
+# driver's swap guard refuse what they must; a consumer that reads a
+# repository not known to be public is reported by name, result, exit status
+# and duration only. A shell suite, so the graph does not model it, like the
+# controls below.
 test-downstream-lane:
     bash tests/test_downstream_lane.sh
+    bash tests/test_downstream_private_output.sh
 
 # Run this repository's consumers against this checkout (see AGENTS.md,
 # "Downstream lane"). Needs a sibling layout like CI's: CT_DIR is the

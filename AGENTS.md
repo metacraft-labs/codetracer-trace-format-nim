@@ -66,7 +66,7 @@ shell if you want a shared cache instead.
 | `just build`                | `repro build`: `ct-print` + `ct-space` + `ctfs-salvage` + `libcodetracer_trace_writer.a` |
 | `just build-static-lib`     | Only the C-FFI static library the Rust crate links                    |
 | `just test`                 | `repro test` (the declared corpus and the C-FFI hosts) **+** `just test-ffi-controls` **+** `just test-downstream-lane` |
-| `just test-downstream-lane` | The downstream lane's contract (`tests/test_downstream_lane.sh`, no network, runs no consumer) |
+| `just test-downstream-lane` | The downstream lane's contract (`tests/test_downstream_lane.sh` and `tests/test_downstream_private_output.sh`, no network, runs no consumer) |
 | `just test-downstream`      | Runs the consumers against this checkout from a sibling layout (see "Downstream lane") |
 | `just test-ffi-controls`    | The must-fail controls the graph does not model: `nimble testFfiThreads` and the two mutation builds of `test_ffi_failures_reach_the_caller` |
 | `just test-nim`             | Only `nimble test`, run directly                                      |
@@ -333,6 +333,23 @@ sibling. Its swap guard refuses a layout whose
 `../codetracer-trace-format-nim` is not this checkout.
 `tests/test_downstream_lane.sh` (`just test-downstream-lane`) holds the
 workflow, the lock, the resolver and the driver to all of this.
+
+**Private consumers.** A consumer that reads a private repository, or one not
+known to be public, shows only its name, result, exit status and duration in
+the job log, then its `CONSUMER` line. Its output stays on the runner, in
+`~/.local/state/codetracer-build-output/<run>-<attempt>-<job>/`, which only the
+runner's user can read and which is removed once untouched for seven days; where
+that cannot be made, in a new folder under `$RUNNER_TEMP`
+(`ci/lib/build-quietly.sh`, taken unchanged from codetracer). So no step may
+upload, print or cache `$RUNNER_TEMP`. The workflow hands the driver the resolver's
+answer. A repository counts as public only when the resolver ran, gave a
+well-formed private list, planned the repository and did not name it private;
+the driver's `ALWAYS_PRIVATE` names those that never are. Run locally, without
+a resolver's answer, every consumer is withheld and its output's file is named
+before it starts. The upload takes only `public/` under the
+log folder: the public consumers' logs, ct-print's build log and the summary.
+`tests/test_downstream_private_output.sh` plants a marker in a stand-in
+private consumer and checks every way out.
 
 Other recorders also link the writer through the same crate (beam, cairo,
 cardano, circom, evm, flow, fuel, js, leo, miden, move, php, solana, ton). The
