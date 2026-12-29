@@ -8,6 +8,7 @@
 import std/[os, strutils, tempfiles]
 import results
 import codetracer_ctfs
+import codetracer_ctfs/block_mapping
 
 proc test_streaming_basic() {.raises: [].} =
   ## Create a streaming CTFS, write data, verify it appears on disk.
@@ -457,6 +458,147 @@ proc test_streaming_open_file_refusals() {.raises: [CatchableError].} =
   doAssert getFileSize(empty) == 0
   echo "PASS: test_streaming_open_file_refusals"
 
+type CallerFile = object
+  ## A file whose writes and close the test supplies.
+  file: File
+  writes, closes: int
+  refuseFrom: int          ## the write with this number and later ones are refused; 0: none
+  failFrom, failTo: int    ## these fail, as on a full disk
+
+proc callerWrite(context: pointer, offset: int64, data: pointer,
+                 len: int): StreamWrite {.nimcall, gcsafe, raises: [].} =
+  let f = cast[ptr CallerFile](context)
+  inc f.writes
+  if f.refuseFrom > 0 and f.writes >= f.refuseFrom: return swRefused
+  if f.writes in f.failFrom .. f.failTo: return swFailed
+  try:
+    f.file.setFilePos(offset)
+    result = if f.file.writeBuffer(data, len) == len: swDone else: swFailed
+    f.file.flushFile()
+  except IOError, OSError: result = swFailed
+
+proc callerClose(context: pointer): bool {.nimcall, gcsafe, raises: [].} =
+  let f = cast[ptr CallerFile](context)
+  inc f.closes
+  f.file.close()
+  true
+
+proc test_streaming_caller_supplies_the_calls() {.raises: [CatchableError].} =
+  ## With the caller's write and close the file is byte for byte the one the
+  ## library writes itself, at every step, and the library keeps no handle.
+  let dir = createTempDir("ctfs_calls_", "")
+  defer: removeDir(dir)
+  for mode in [lpmHosted, lpmInGuest, lpmFileOnly]:
+    for blockSize in [1024'u32, DefaultBlockSize]:
+      let own = dir / ("own-" & $mode & "-" & $blockSize & ".ct")
+      let supplied = dir / ("supplied-" & $mode & "-" & $blockSize & ".ct")
+      let first = createCtfsStreaming(own, blockSize, livePage = mode)
+      doAssert first.isOk, "by name: " & first.error
+      var a = first.get()
+      doAssert a.streamFile != nil
+      let expected = a.fillSteps(own)
+
+      var caller = CallerFile(file: open(supplied, fmReadWrite))
+      let second = createCtfsStreaming(caller.file, supplied, blockSize,
+        livePage = mode, calls = StreamFileCalls(context: addr caller,
+          write: callerWrite, close: callerClose))
+      doAssert second.isOk, "with calls: " & second.error
+      var b = second.get()
+      doAssert b.streamFile == nil, "the library kept the file"
+      let actual = b.fillSteps(supplied)
+      doAssert expected == actual,
+        $mode & ", " & $blockSize & "-byte blocks: the files differ"
+      doAssert caller.writes > 10 and caller.closes == 1
+      doAssert b.closeCtfs().isOk and caller.closes == 1, "closed twice"
+  echo "PASS: test_streaming_caller_supplies_the_calls"
+
+proc test_streaming_caller_write_fails_for_a_while() {.raises: [CatchableError].} =
+  ## A failed write is asked for again, by the next publication or the close:
+  ## the finished file is the one without the failure. One that keeps failing
+  ## is reported.
+  let dir = createTempDir("ctfs_calls_", "")
+  defer: removeDir(dir)
+  proc record(path: string, failFrom, failTo: int): Result[void, string]
+      {.raises: [CatchableError].} =
+    var caller = CallerFile(file: open(path, fmReadWrite), failFrom: failFrom,
+                            failTo: failTo)
+    var c = createCtfsStreaming(caller.file, path, 1024, calls =
+      StreamFileCalls(context: addr caller, write: callerWrite,
+                      close: callerClose)).get()
+    var member = c.addFile("events.log").get()
+    for round in 1 .. 6:
+      c.writeToFile(member, newSeq[byte](3000)).get()
+      c.syncEntry(member)
+    result = c.closeCtfs()
+    doAssert caller.closes == 1
+  let whole = record(dir / "whole.ct", 0, -1)
+  doAssert whole.isOk
+  for first in 2 .. 8:
+    let path = dir / ($first & ".ct")
+    let closed = record(path, first, first + 2)
+    doAssert closed.isOk, "from write " & $first & ": " & closed.error
+    doAssert readFile(path) == readFile(dir / "whole.ct")
+  let never = record(dir / "never.ct", 4, int.high)
+  doAssert never.isErr and "failed" in never.error
+  echo "PASS: test_streaming_caller_write_fails_for_a_while"
+
+proc test_streaming_caller_refuses_a_write() {.raises: [CatchableError].} =
+  ## After a refused write the library asks for no other, whatever is called
+  ## on the container; the file keeps what it had, and the close reports it.
+  let dir = createTempDir("ctfs_calls_", "")
+  defer: removeDir(dir)
+  for mode in [lpmHosted, lpmInGuest, lpmFileOnly]:
+    for refuseFrom in 1 .. 6:
+      let path = dir / ($mode & "-" & $refuseFrom & ".ct")
+      var caller = CallerFile(file: open(path, fmReadWrite),
+                              refuseFrom: refuseFrom)
+      let made = createCtfsStreaming(caller.file, path, 1024, livePage = mode,
+        calls = StreamFileCalls(context: addr caller, write: callerWrite,
+                                close: callerClose))
+      if refuseFrom == 1:
+        doAssert made.isErr and caller.writes == 1 and caller.closes == 1
+        doAssert getFileSize(path) == 0
+        continue
+      doAssert made.isOk, made.error
+      var c = made.get()
+      var kept = ""
+      let added = c.addFile("events.log")
+      doAssert added.isOk
+      var member = added.get()
+      for round in 1 .. 6:
+        discard c.writeToFile(member, newSeq[byte](3000))
+        c.syncEntry(member)
+        c.syncAllEntries()
+        if caller.writes >= refuseFrom and kept.len == 0: kept = readFile(path)
+      doAssert caller.writes == refuseFrom, $mode & ": " & $caller.writes &
+        " writes asked for, the one refused was number " & $refuseFrom
+      let closed = c.closeCtfs()
+      doAssert closed.isErr and "refused" in closed.error, "close said nothing"
+      doAssert caller.writes == refuseFrom and caller.closes == 1
+      doAssert readFile(path) == kept, "the file changed after the refusal"
+  # A refused write that leaves nothing pending is reported all the same, and
+  # nothing is announced as published afterwards.
+  let path = dir / "announced.ct"
+  var caller = CallerFile(file: open(path, fmReadWrite))
+  var c = createCtfsStreaming(caller.file, path, 1024, calls = StreamFileCalls(
+    context: addr caller, write: callerWrite, close: callerClose)).get()
+  var announced = 0
+  c.sealObserver = SealObserver(
+    beforeSeal: proc (ordinal: uint64, items: seq[SealItem]) = inc announced)
+  var member = c.addFile("events.log").get()
+  c.syncEntry(member)
+  doAssert announced > 0
+  caller.refuseFrom = caller.writes + 1
+  doAssert not c.handBytesToOs(0, c.data[0 ..< 8])
+  let before = announced
+  discard c.writeToFile(member, newSeq[byte](100))
+  c.syncEntry(member)
+  doAssert announced == before, "a member was announced after the refusal"
+  let closed = c.closeCtfs()
+  doAssert closed.isErr and closed.error.endsWith("was refused"), "close: " &
+    (if closed.isErr: closed.error else: "ok")
+  echo "PASS: test_streaming_caller_refuses_a_write"
+
 # Run all tests
 test_streaming_basic()
 test_streaming_multiple_files()
@@ -466,3 +608,6 @@ test_streaming_incremental_visibility()
 test_streaming_crosses_level_2_boundary()
 test_streaming_on_an_open_file()
 test_streaming_open_file_refusals()
+test_streaming_caller_supplies_the_calls()
+test_streaming_caller_write_fails_for_a_while()
+test_streaming_caller_refuses_a_write()

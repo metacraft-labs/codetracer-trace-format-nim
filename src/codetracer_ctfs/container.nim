@@ -763,7 +763,7 @@ proc publish*(c: var Ctfs) =
   ## seal"): it increments nothing and the observer does not see it. A write
   ## that fails is retried by the next publication, and `closeCtfs` reports it
   ## (`ioFailure`).
-  if not c.streaming or c.failedObservedSeal:
+  if not c.streaming or c.failedObservedSeal or c.streamRefused:
     return
   c.flushDirtyData()
   if c.rootPublicationOrder.len > 0 and c.dirtyBlocks.len > 0:
@@ -832,6 +832,17 @@ proc syncRootBlock*(c: var Ctfs) =
   ## trace it has just written — reads the pre-close image back.
   c.publish()
 
+proc closeStreamFile*(c: var Ctfs): Result[void, string] =
+  ## Close the streaming file, once: by the library, or by the caller's
+  ## `close`.
+  if c.streamCalls.close == nil:
+    return c.streamFile.closeChecked()
+  let calls = c.streamCalls
+  c.streamCalls.close = nil
+  c.streamFile = nil
+  if calls.close(calls.context): ok()
+  else: err("the caller's close of the streaming file failed")
+
 proc releaseContainerResources(c: var Ctfs): Result[void, string] =
   ## One teardown for close and nonpublishing abort. Observers are registered
   ## by path as well as on the container object; release both registrations.
@@ -846,7 +857,7 @@ proc releaseContainerResources(c: var Ctfs): Result[void, string] =
   if c.page != nil:
     closeLivePage(c.page)
     c.page = nil
-  let closed = c.streamFile.closeChecked()
+  let closed = c.closeStreamFile()
   c.streaming = false
   c.inClose = false
   closed
@@ -893,7 +904,7 @@ proc closeCtfs*(c: var Ctfs): Result[void, string] {.discardable.} =
   c.inClose = true
   c.publish()
   c.inClose = false
-  var failure = c.ioFailure
+  var failure = if c.streamRefused: earlier else: c.ioFailure
   if failure.len == 0 and (c.dirtyBlocks.len > 0 or c.changedEntries().len > 0):
     failure = "the final seal left blocks or entries unwritten" &
       (if earlier.len > 0: " (earlier: " & earlier & ")" else: "")

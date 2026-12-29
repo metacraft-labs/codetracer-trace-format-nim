@@ -15,20 +15,24 @@ import ./block_mapping
 
 proc startStreaming(file: File, name: string, blockSize, maxRootEntries: uint32,
                     encryption: CtfsEncryptionMethod, maxShards: uint8,
-                    pageCapacity: int, livePage: LivePageMode):
+                    pageCapacity: int, livePage: LivePageMode,
+                    calls = StreamFileCalls()):
                     Result[Ctfs, string] =
   ## The container on the empty open `file`, for both overloads below. The
   ## file is closed when this fails.
   var c = createCtfs(blockSize, maxRootEntries, encryption, maxShards)
   c.streamFile = file
+  c.streamCalls = calls
   let rootEntries = int(headerRootEntryCount(c.data))
   if livePage != lpmFileOnly:
     let page = createLivePage(c.streamFile, rootEntries, pageCapacity, name,
                               livePage)
     if page.isErr:
-      discard c.streamFile.closeChecked()
+      discard c.closeStreamFile()
       return err(page.error)
     c.page = page.get()
+  if calls.write != nil:
+    c.streamFile = nil       # every write and the close are the caller's
   c.streamPath = name
   c.streaming = true
   c.deferWrites = true
@@ -36,7 +40,7 @@ proc startStreaming(file: File, name: string, blockSize, maxRootEntries: uint32,
   if not c.handToOs(0, n):
     if c.page != nil: closeLivePage(c.page)
     c.page = nil
-    discard c.streamFile.closeChecked()
+    discard c.closeStreamFile()
     return err("failed to write the root region of streaming file " & name &
       ": " & c.ioFailure)
   c.fileRoot = c.data[0 ..< n]
@@ -48,7 +52,8 @@ proc createCtfsStreaming*(file: File, name: string,
                           encryption: CtfsEncryptionMethod = emNone,
                           maxShards: uint8 = DefaultMaxShards,
                           pageCapacity: int = DefaultPageCapacity,
-                          livePage: LivePageMode = lpmHosted):
+                          livePage: LivePageMode = lpmHosted,
+                          calls = StreamFileCalls()):
                           Result[Ctfs, string] =
   ## Create a new CTFS container (version 5) that streams writes to `file`,
   ## which the caller has already opened: a temporary file, for example. The
@@ -81,22 +86,32 @@ proc createCtfsStreaming*(file: File, name: string,
   ## by its pid and start time. `lpmFileOnly`: no page; readers follow the
   ## file alone until close, with the guarantees of a reader that cannot
   ## attach.
+  ##
+  ## `calls`: the caller may supply the write and the close
+  ## (`StreamFileCalls`). `file` is then read during this call, for its size
+  ## and its identity, and not used afterwards; its close is `calls.close`,
+  ## also when this call fails.
+  if (calls.write == nil) != (calls.close == nil):
+    return err("a streaming file's write and close are supplied together")
   if file.isNil:
     return err("no open file for the container " & name)
   var f = file
+  proc closeGiven() =
+    if calls.close != nil: discard calls.close(calls.context)
+    else: discard f.closeChecked()
   let refusal = blockSizeRefusal(blockSize)
   if refusal.len > 0:
-    discard f.closeChecked()
+    closeGiven()
     return err(refusal)
   try:
     if f.getFileSize() != 0:
-      discard f.closeChecked()
+      closeGiven()
       return err("the streaming file is not empty: " & name)
   except IOError, OSError:
-    discard f.closeChecked()
+    closeGiven()
     return err("cannot read the size of streaming file: " & name)
   startStreaming(f, name, blockSize, maxRootEntries, encryption, maxShards,
-                 pageCapacity, livePage)
+                 pageCapacity, livePage, calls)
 
 proc createCtfsStreaming*(path: string, blockSize: uint32 = DefaultBlockSize,
                           maxRootEntries: uint32 = DefaultMaxRootEntries,
