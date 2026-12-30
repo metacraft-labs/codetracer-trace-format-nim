@@ -53,7 +53,7 @@ RESOLVER="$ROOT/ci/downstream/codetracer-revision.sh"
 DRIVER="$ROOT/ci/downstream/run-consumers.sh"
 # The number of assertions this suite makes when every section runs. A
 # section that is deleted or short-circuited changes it, and the suite fails.
-EXPECTED_ASSERTIONS=69
+EXPECTED_ASSERTIONS=71
 
 pass=0 failn=0
 ok() {
@@ -309,6 +309,42 @@ if [ -n "$repro_line" ] && [ -n "$native_line" ] && [ "$repro_line" -lt "$native
 else
 	fail "repro is installed (setup-reprobuild) before the codetracer-native-recorder step" \
 		"setup-reprobuild at line '${repro_line}', native recorder step at line '${native_line}'"
+fi
+# Where no archive of the pin can be installed, setup-reprobuild builds repro
+# from source, for longer than a token lives (run 52712327410: 86 minutes,
+# then "401 Bad credentials"). So it comes after every other step that fetches
+# with a token or enters a dev shell, and takes the job's second one.
+last_fetch_line=0
+for name in "Realise codetracer's ci dev shell" \
+	"Mint the token for the sibling clones and the fetches after them" \
+	"Clone the public siblings from codetracer's locks" \
+	"Fetch every flake input later steps evaluate, while the token is valid" \
+	"Fetch the native backend's Cargo dependencies, while the token is valid" \
+	"Allow direnv in the freshly cloned siblings"; do
+	line="$(grep -nxF "      - name: $name" "$WF" | cut -d: -f1)"
+	if ! [[ "$line" =~ ^[0-9]+$ ]]; then
+		last_fetch_line="none: no single step '$name'"
+		break
+	fi
+	[ "$line" -le "$last_fetch_line" ] || last_fetch_line="$line"
+done
+install_step="$(awk '/^      - / { p = 0 } /^      - name: Install repro for/ { p = 1 } p && !/^ *#/' "$WF")"
+after_install="$(awk 'p && /^      - / { print; exit } /uses: metacraft-labs\/metacraft-github-actions\/setup-reprobuild@/ { p = 1 }' "$WF")"
+if [[ "$last_fetch_line" =~ ^[0-9]+$ ]] && [ -n "$repro_line" ] && [ "$repro_line" -gt "$last_fetch_line" ] &&
+	grep -qxF '          gh-token: ${{ steps.clone_token.outputs.token }}' <<<"$install_step" &&
+	[ "$after_install" = "      - name: codetracer-readers" ]; then
+	ok "repro is installed after every other step that needs a token, with the second token, right before the consumers"
+else
+	fail "repro is installed after every other step that needs a token, with the second token, right before the consumers" \
+		"setup-reprobuild at line '${repro_line}', last fetching step at line '${last_fetch_line}', next step: '${after_install}'" "$install_step"
+fi
+# The native recorder's two `repro exec` rows enter codetracer-trace-format's
+# dev shell, and by then the token may be dead. Its flake inputs are fetched
+# with the others.
+if awk '/^      - / { p = 0 } /^      - name: Fetch every flake input/ { p = 1 } p' "$WF" | grep -xF '            "${PARENT}/codetracer-trace-format:default" \' >/dev/null; then
+	ok "codetracer-trace-format's flake inputs are fetched while the token is valid"
+else
+	fail "codetracer-trace-format's flake inputs are fetched while the token is valid"
 fi
 # The native recorder builds codetracer-native-backend, whose private git
 # dependency (lldb-sys) Cargo must fetch with the job's Git credential. That

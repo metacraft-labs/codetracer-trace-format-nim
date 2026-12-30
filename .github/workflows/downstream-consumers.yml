@@ -283,24 +283,6 @@ jobs:
             codetracer-trace-format-nim
             ${{ steps.resolve.outputs.private }}
 
-      - name: Install repro for the native recorder's cross-repo rows
-        # Two ct_recorder rows (test_metadata_compat, test_filemap_compat)
-        # compare the recorder's bytes with codetracer-trace-format's by
-        # running `repro exec <codetracer-trace-format> -- cargo test ...`,
-        # and refuse to run without a `repro` on PATH
-        # (tests/support/repro_exec_capability.nim in the recorder). The nix
-        # flavour of setup-dev-env installs none, and neither does the
-        # recorder's dev shell, so without this step both rows fail with
-        # "this row needs the workspace's current repro on PATH (found none)".
-        # No version is named: the action installs the organisation's pin
-        # (metacraft-github-actions pins/reprobuild.json), as the recorder's
-        # own linux-tests.yml step for the same rows does.
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dev
-        with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-
       - name: Stage codetracer's provisioning action at the revision under test
         # `uses:` cannot take an expression, so the action is copied from the
         # codetracer checkout and used from there: the action that provisions
@@ -383,6 +365,7 @@ jobs:
           bash "${CT_DIR}/ci/prefetch-ci-flake-inputs.sh" --ct-dir "${CT_DIR}" \
             "${CT_DIR}:ci" \
             "${GITHUB_WORKSPACE}:default" \
+            "${PARENT}/codetracer-trace-format:default" \
             "${PARENT}/codetracer-ruby-recorder:default" \
             "${PARENT}/codetracer-python-recorder:default" \
             "${PARENT}/codetracer-polkavm-recorder:default"
@@ -427,6 +410,31 @@ jobs:
               echo "direnv allow: ${dir}"
             fi
           done
+
+      - name: Install repro for the native recorder's cross-repo rows
+        # Two ct_recorder rows (test_metadata_compat, test_filemap_compat)
+        # compare the recorder's bytes with codetracer-trace-format's by
+        # running `repro exec <codetracer-trace-format> -- cargo test ...`,
+        # and refuse to run without a `repro` on PATH
+        # (tests/support/repro_exec_capability.nim in the recorder). The nix
+        # flavour of setup-dev-env installs none, and neither does the
+        # recorder's dev shell, so without this step both rows fail with
+        # "this row needs the workspace's current repro on PATH (found none)".
+        # No version is named: the action installs the organisation's pin
+        # (metacraft-github-actions pins/reprobuild.json), as the recorder's
+        # own linux-tests.yml step for the same rows does.
+        #
+        # Last before the consumers, which fetch nothing with a token: where no
+        # archive of the pin can be installed the action builds it from
+        # source, which took 86 minutes in run 52712327410. A token lives one
+        # hour, and the dev shell realised after this step then got "401 Bad
+        # credentials". The steps above use the `repro` of codetracer's own
+        # dev shell.
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dev
+        with:
+          gh-token: ${{ steps.clone_token.outputs.token }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
 
       # One step per consumer, each run whatever happened to the previous one,
       # so one red consumer does not hide the others. Each ends with a

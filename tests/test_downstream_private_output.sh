@@ -306,7 +306,6 @@ Clone codetracer at the pinned revision
 Refuse a codetracer revision that lacks what this lane runs
 Resolve every sibling from codetracer's locks and homes
 Setup dev env + clone the private siblings
-Install repro for the native recorder's cross-repo rows
 Stage codetracer's provisioning action at the revision under test
 Realise codetracer's ci dev shell
 Mint the token for the sibling clones and the fetches after them
@@ -315,6 +314,7 @@ Confirm the commit under test is still the sibling
 Fetch every flake input later steps evaluate, while the token is valid
 Fetch the native backend's Cargo dependencies, while the token is valid
 Allow direnv in the freshly cloned siblings
+Install repro for the native recorder's cross-repo rows
 codetracer-readers
 codetracer-native-recorder
 codetracer-ruby-recorder
