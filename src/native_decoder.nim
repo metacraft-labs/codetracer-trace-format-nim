@@ -128,6 +128,36 @@ const
   ## OS event log magic ("EIDX") — see ct_recorder/event_log_writer.nim.
   EventLogMagic* = [byte(0x45), byte(0x49), byte(0x44), byte(0x58)]
 
+  ## One recorded ordered atomic stored as one event (`Multi-Core-Recorder.md`
+  ## §9.2.1, "Ordered-atomic trace event"). Only a recording whose `meta.dat`
+  ## declares `FlagExtMcrOrderedAtomicEvents` may hold one
+  ## (`CTFS-Binary-Format.md` §2.3):
+  ##   off 0..25  : header: type 141, size 64, ctTid, geid g, tick t
+  ##   off 26..55 : the v2 ordered acquire's payload: address @0, 'TATO' @8,
+  ##                index @12, pre-value @16, siteMeta @24
+  ##   off 56..63 : the release's turn, all 64 bits
+  ## It stands for exactly two events, and is never surfaced itself:
+  ##   acquire = header(evSyncLockAcquireSuccess, 56, ctTid, g, t)
+  ##             + payload[0..29], 'TATO' written @8
+  ##   release = header(evSyncLockRelease, 46, ctTid, g+1, t+1)
+  ##             + address + 'TATO' + the turn as one u64 @12
+  EvSyncLockAcquireSuccess* = 1'u16
+  EvSyncLockRelease* = 2'u16
+  EvSyncOrderedAtomic* = 141'u16
+  OrderedAtomicEventSize* = 64
+  OrderedAcquirePayloadSize* = 30
+  OrderedReleasePayloadSize* = 20
+  OrderedAtomicTagOffset* = 8
+  OrderedReleaseTurnOffset* = 12
+  OrderedAtomicTurnOffset* = OrderedAcquirePayloadSize
+  OrderedAtomicTag* = 0x544F4154'u32
+    ## 'TATO', stored as a little-endian u32.
+
+when EventHeaderSize + OrderedAtomicTurnOffset + 8 !=
+    OrderedAtomicEventSize or 2 * EventHeaderSize +
+    OrderedAcquirePayloadSize + OrderedReleasePayloadSize != 102:
+  {.error: "the ordered-atomic layout: a 64-byte stored event, a 102-byte pair".}
+
 # ---------------------------------------------------------------------------
 # Small endian helpers (kept local to avoid a stew dep at the call site).
 # ---------------------------------------------------------------------------
@@ -361,11 +391,48 @@ proc readThreadStream(data: openArray[byte], blockSize, maxRoot: uint32,
       return ok(dec.get())
   ok(raw)
 
-proc decodeThreadEvents(threadId: uint32, stream: seq[byte]):
+proc expandOrderedAtomic(threadId: uint32, stream: openArray[byte], pos: int,
+                         ctTid: uint32, geid, tick: uint64):
+    array[2, NativeEvent] =
+  ## The acquire and the release the `evSyncOrderedAtomic` stored at
+  ## `stream[pos]` stands for, byte for byte as §9.2.1,
+  ## _Expansion_, gives them. The stored tag bytes (payload @8)
+  ## are not read: the tag is written. The halves'
+  ## geid and tick add one with u64 wrap-around.
+  let p = pos + EventHeaderSize
+  var acquire = newSeq[byte](OrderedAcquirePayloadSize)
+  for i in 0 ..< OrderedAcquirePayloadSize:
+    acquire[i] = stream[p + i]
+  var release = newSeq[byte](OrderedReleasePayloadSize)
+  for i in 0 ..< 8:   # the operand address, then the turn
+    release[i] = stream[p + i]
+    release[OrderedReleaseTurnOffset + i] =
+      stream[p + OrderedAtomicTurnOffset + i]
+  let tag = toBytesLE(OrderedAtomicTag)
+  for i in 0 ..< tag.len:
+    acquire[OrderedAtomicTagOffset + i] = tag[i]
+    release[OrderedAtomicTagOffset + i] = tag[i]
+  [NativeEvent(threadId: threadId, eventType: EvSyncLockAcquireSuccess,
+     size: uint32(EventHeaderSize + OrderedAcquirePayloadSize),
+     ctTid: ctTid, geid: geid, tick: tick, payload: acquire,
+     streamOffset: pos),
+   NativeEvent(threadId: threadId, eventType: EvSyncLockRelease,
+     size: uint32(EventHeaderSize + OrderedReleasePayloadSize),
+     ctTid: ctTid, geid: geid + 1'u64, tick: tick + 1'u64, payload: release,
+     streamOffset: pos)]
+
+proc decodeThreadEvents(threadId: uint32, stream: seq[byte],
+                        orderedAtomicDeclared: bool):
     Result[seq[NativeEvent], string] =
   ## Walk a per-thread stream, slicing on the size field of each event header.
   ## Any header whose `size` would overrun the buffer is treated as a hard
   ## decode error — we never silently skip past corrupt regions.
+  ##
+  ## An `evSyncOrderedAtomic` (type 141) is expanded into the acquire and the
+  ## release it stands for; both halves keep the stored event's
+  ## `streamOffset`. It is refused, naming it, when the recording's
+  ## `meta.dat` does not declare `FlagExtMcrOrderedAtomicEvents`
+  ## (`orderedAtomicDeclared`), and when its size is not 64.
   # Count first, so the records are allocated once at their final size: a
   # seq grown by doubling holds up to three times its contents while it
   # reallocates, which on a large bundle is most of the decoder's peak.
@@ -376,6 +443,8 @@ proc decodeThreadEvents(threadId: uint32, stream: seq[byte]):
     if size < EventHeaderSize:
       break
     inc total
+    if readU16LE(stream, probe) == EvSyncOrderedAtomic:
+      inc total
     probe += size
   var events = newSeqOfCap[NativeEvent](total)
   var pos = 0
@@ -392,6 +461,18 @@ proc decodeThreadEvents(threadId: uint32, stream: seq[byte]):
       return err(
         "thread " & $threadId & ": event size " & $size &
         " < EventHeaderSize at offset " & $pos)
+    if etype == EvSyncOrderedAtomic:
+      if not orderedAtomicDeclared:
+        return err(
+          "thread " & $threadId & ": evSyncOrderedAtomic (event type " &
+          $EvSyncOrderedAtomic & ") at offset " & $pos & " in a recording " &
+          "whose meta.dat does not declare flags_ext bit 1 " &
+          "(FlagExtMcrOrderedAtomicEvents, 0x00000002)")
+      if size != uint32(OrderedAtomicEventSize):
+        return err(
+          "thread " & $threadId & ": evSyncOrderedAtomic (event type " &
+          $EvSyncOrderedAtomic & ") of size " & $size & " at offset " & $pos &
+          ", not " & $OrderedAtomicEventSize)
     if pos + int(size) > stream.len:
       return err(
         "thread " & $threadId & ": event size " & $size &
@@ -400,6 +481,11 @@ proc decodeThreadEvents(threadId: uint32, stream: seq[byte]):
     let ctTid = readU32LE(stream, pos + 6)
     let geid = readU64LE(stream, pos + 10)
     let tick = readU64LE(stream, pos + 18)
+    if etype == EvSyncOrderedAtomic:
+      for half in expandOrderedAtomic(threadId, stream, pos, ctTid, geid, tick):
+        events.add(half)
+      pos += int(size)
+      continue
     var payload: seq[byte] = @[]
     let payloadLen = int(size) - EventHeaderSize
     if payloadLen > 0:
@@ -497,6 +583,7 @@ proc nativeEventTypeName*(et: uint16): string =
   of 80: "evTraceContextSpanStart"
   of 81: "evTraceContextSpanEnd"
   of 90: "evReplayBlockForever"
+  of 141: "evSyncOrderedAtomic"
   else: "ev_unknown_" & $et
 
 # ---------------------------------------------------------------------------
@@ -842,7 +929,7 @@ proc decodeNativeDocument*(data: openArray[byte], opts: NativeOpts):
       let streamR = readThreadStream(data, info.blockSize, info.maxRoot, name)
       if streamR.isErr:
         return err(streamR.error)
-      evR = decodeThreadEvents(tid, streamR.get())
+      evR = decodeThreadEvents(tid, streamR.get(), md.mcrOrderedAtomicEvents)
     if evR.isErr:
       return err(evR.error)
     perThread.add(move evR.get())

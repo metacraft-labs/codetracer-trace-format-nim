@@ -299,6 +299,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_correlation_marker_api.nim", binary: "build/test-bin/test_correlation_marker_api"),
   TestSpec(source: "tests/test_close_publishes_entry_sizes.nim", binary: "build/test-bin/test_close_publishes_entry_sizes"),
   TestSpec(source: "tests/test_meta_dat.nim", binary: "build/test-bin/test_meta_dat"),
+  TestSpec(source: "tests/test_meta_dat_mcr_ordered_atomic.nim", binary: "build/test-bin/test_meta_dat_mcr_ordered_atomic"),
   TestSpec(source: "tests/test_writer_meta_blocks.nim", binary: "build/test-bin/test_writer_meta_blocks"),
   TestSpec(source: "tests/test_namespace_descriptor.nim", binary: "build/test-bin/test_namespace_descriptor"),
   TestSpec(source: "tests/test_sub_block_pool.nim", binary: "build/test-bin/test_sub_block_pool"),
@@ -358,6 +359,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_ct_print_full.nim", binary: "build/test-bin/test_ct_print_full"),
   TestSpec(source: "tests/test_ct_print_native.nim", binary: "build/test-bin/test_ct_print_native"),
   TestSpec(source: "tests/test_ct_print_event_log_preview.nim", binary: "build/test-bin/test_ct_print_event_log_preview"),
+  TestSpec(source: "tests/test_native_decoder_ordered_atomic.nim", binary: "build/test-bin/test_native_decoder_ordered_atomic"),
   TestSpec(source: "tests/test_managed_sender.nim", binary: "build/test-bin/test_managed_sender"),
   # Starts a MinIO and a Python stand-in of codetracer-ci's upload routes,
   # both from the dev shell (``flake.nix``).
@@ -418,6 +420,7 @@ const testSpecs: seq[TestSpec] = @[
   # module doc) and import it from `tests/` (`-p:tests`).
   TestSpec(source: "tests/test_ct_print_agreement.nim", binary: "build/test-bin/test_ct_print_agreement", pool: CtPrintPool, extraPaths: @["tests"]),
   TestSpec(source: "tests/test_ct_print_full_large_unsigned.nim", binary: "build/test-bin/test_ct_print_full_large_unsigned", pool: CtPrintPool, extraPaths: @["tests"]),
+  TestSpec(source: "tests/test_ct_print_refuses_unparsed_meta_dat.nim", binary: "build/test-bin/test_ct_print_refuses_unparsed_meta_dat", pool: CtPrintPool, extraPaths: @["tests"]),
   TestSpec(source: "tests/test_ct_print_full_streams.nim", binary: "build/test-bin/test_ct_print_full_streams", pool: CtPrintPool, extraPaths: @["tests"]),
   # Recorded bytes in every JSON mode: well-formed UTF-8 output, exact
   # round trip through the hex/base64 fields. Compiles ct-print at runtime.

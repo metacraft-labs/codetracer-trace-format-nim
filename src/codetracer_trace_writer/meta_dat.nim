@@ -397,12 +397,23 @@ const
     ## container that does not declare it (`internal-files.md` §"Extended
     ## flags (`flags_ext`)", `trace-events.md` §"Source Reload Marker").
 
-  KnownExtFlags*: uint32 = FlagExtHasSourceReload
+  FlagExtMcrOrderedAtomicEvents*: uint32 = 2   # ext bit 1 (global bit 17)
+    ## A capability declared at open: an MCR recording's per-thread event
+    ## streams MAY contain ``evSyncOrderedAtomic`` (type 141), one stored
+    ## event for an ordered atomic's acquire and release. A recording that
+    ## declared it and holds none is well-formed. ``native_decoder`` expands
+    ## the event into the pair and refuses type 141 in a recording that does
+    ## not declare it (`internal-files.md` §"Extended flags (`flags_ext`)";
+    ## codetracer-specs `CTFS-Binary-Format.md` §2.3, §2.12).
+
+  KnownExtFlags*: uint32 = FlagExtHasSourceReload or
+    FlagExtMcrOrderedAtomicEvents
     ## Every ``flags_ext`` bit this reader understands.  ``readMetaDat``
     ## rejects a v5 header whose extended word has bits outside this
     ## mask, the same strict-rejection contract ``KnownFlags`` enforces
-    ## for the u16.  31 bits remain, so the next flag after this one is
-    ## an ordinary addition rather than another format decision.
+    ## for the u16, and names the bits it found and this mask.  Bits 2-31
+    ## remain, so the next flag is an ordinary addition rather than another
+    ## format decision.
     ## P6.5 (column-extension back-compat): every flag bit this reader
     ## understands.  ``readMetaDat`` rejects any meta.dat whose flag
     ## word has bits outside this mask set, per
@@ -534,6 +545,12 @@ type
       ## is not recoverable without decoding it, so a skip re-reads the
       ## payload varints as further events and the stream decodes
       ## shorter and plausibly.
+    mcrOrderedAtomicEvents*: bool
+      ## True iff the `flags_ext` word carries
+      ## `FlagExtMcrOrderedAtomicEvents`: the MCR per-thread event streams
+      ## may contain `evSyncOrderedAtomic` (type 141), which a stream reader
+      ## expands into its acquire and release. Clear means type 141 must be
+      ## REFUSED, naming the type and the bit.
     flagsExt*: uint32
       ## The raw `flags_ext` word.  Surfaced so a consumer can report
       ## what a container DECLARED, not only what this reader knows how
@@ -586,6 +603,9 @@ type
     hasLineCountTable*: bool
     hasCorrelationIndex*: bool
     hasSourceReload*: bool
+    mcrOrderedAtomicEvents*: bool
+      ## Declares `FlagExtMcrOrderedAtomicEvents`: the recorder may write
+      ## `evSyncOrderedAtomic` (type 141) to the per-thread event streams.
 
 proc metaTextIsUtf8(s: string): bool =
   ## Well-formed UTF-8 as RFC 3629 defines it. `std/unicode.validateUtf8`
@@ -643,6 +663,8 @@ proc encodeMetaDat*(meta: TraceMetadata,
   var extFlags: uint32 = 0
   if input.hasSourceReload:
     extFlags = extFlags or FlagExtHasSourceReload
+  if input.mcrOrderedAtomicEvents:
+    extFlags = extFlags or FlagExtMcrOrderedAtomicEvents
 
   var flags: uint16 = 0
   if input.mcrFields.isSome:
@@ -777,6 +799,7 @@ proc writeMetaDat*(
     hasLineCountTable: bool = false,
     hasCorrelationIndex: bool = false,
     hasSourceReload: bool = false,
+    mcrOrderedAtomicEvents: bool = false,
 ): Result[void, string] =
   ## Write a version 7 `meta.dat` to a CTFS internal file, in one append.
   let buf = ? encodeMetaDat(meta, MetaDatFlagsInput(
@@ -794,7 +817,8 @@ proc writeMetaDat*(
     hasInterningTables: hasInterningTables, hasSpanStream: hasSpanStream,
     hasLineCountTable: hasLineCountTable,
     hasCorrelationIndex: hasCorrelationIndex,
-    hasSourceReload: hasSourceReload))
+    hasSourceReload: hasSourceReload,
+    mcrOrderedAtomicEvents: mcrOrderedAtomicEvents))
   ? c.writeToFile(f, buf)
   ok()
 
@@ -957,7 +981,9 @@ proc readMetaDat*(data: openArray[byte]): Result[MetaDatContents, string] =
   let unknownExt = flagsExt and (not KnownExtFlags)
   if unknownExt != 0:
     return err("meta.dat: flags_ext carries bits this reader does not " &
-      "implement: 0x" & toHex(BiggestInt(unknownExt), 8))
+      "implement: 0x" & toHex(BiggestInt(unknownExt), 8) &
+      " (this reader implements 0x" & toHex(BiggestInt(KnownExtFlags), 8) &
+      ")")
 
   # P6.5: strict back-compat rejection.  Any flag bit outside this
   # reader's ``KnownFlags`` set causes the open to fail cleanly rather
@@ -994,6 +1020,7 @@ proc readMetaDat*(data: openArray[byte]): Result[MetaDatContents, string] =
 
   result.ok(MetaDatContents(version: version, flagsExt: flagsExt,
     hasSourceReload: (flagsExt and FlagExtHasSourceReload) != 0,
+    mcrOrderedAtomicEvents: (flagsExt and FlagExtMcrOrderedAtomicEvents) != 0,
     hasColumnAwareSteps: (flags and FlagHasColumnAwareSteps) != 0,
     hasCorrelationIndex: (flags and FlagHasCorrelationIndex) != 0,
     hasAlternateSourceViews: (flags and FlagHasAlternateSourceViews) != 0,
@@ -1053,6 +1080,7 @@ proc writeMetaDatToBuffer*(
     hasLineCountTable: bool = false,
     hasCorrelationIndex: bool = false,
     hasSourceReload: bool = false,
+    mcrOrderedAtomicEvents: bool = false,
 ): seq[byte] =
   ## Serialize meta.dat to an in-memory byte buffer — the same bytes
   ## `writeMetaDat` writes, from the same `encodeMetaDat`.
@@ -1075,6 +1103,7 @@ proc writeMetaDatToBuffer*(
     hasInterningTables: hasInterningTables, hasSpanStream: hasSpanStream,
     hasLineCountTable: hasLineCountTable,
     hasCorrelationIndex: hasCorrelationIndex,
-    hasSourceReload: hasSourceReload))
+    hasSourceReload: hasSourceReload,
+    mcrOrderedAtomicEvents: mcrOrderedAtomicEvents))
   doAssert res.isOk, "writeMetaDatToBuffer: " & (if res.isErr: res.unsafeError else: "")
   res.get()

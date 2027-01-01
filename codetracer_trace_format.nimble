@@ -187,6 +187,9 @@ task test, "Run all tests":
   when not defined(windows):
     exec "nim c -r -d:release -p:src tests/test_managed_sender_ci_routes.nim"
   exec "nim c -r tests/test_meta_dat.nim"
+  # meta.dat flags_ext bit 1 (MCR ordered-atomic events): written, read, and
+  # an unknown bit refused naming the bits found and the bits implemented.
+  exec "nim c -r -d:release -p:src tests/test_meta_dat_mcr_ordered_atomic.nim"
   # The writer writes the MCR, replay-launch and layout blocks it is given.
   exec "nim c -r tests/test_writer_meta_blocks.nim"
   exec "nim c -r tests/test_namespace_descriptor.nim"
@@ -391,6 +394,11 @@ task test, "Run all tests":
   # ct-print prints a read's full content when eventlog.dat carries a preview
   # of it, taking the bytes from the thread-stream record with the same geid.
   exec "nim c -r -d:release -p:src tests/test_ct_print_event_log_preview.nim"
+  # ct-print's native decoder expands evSyncOrderedAtomic (type 141) into
+  # its acquire and release, byte for byte the two events, and refuses one in a
+  # recording whose meta.dat does not declare flags_ext bit 1, or of a size
+  # other than 64.
+  exec "nim c -r -d:release -p:src tests/test_native_decoder_ordered_atomic.nim"
   # Line-only orphan pending-value carry-forward (92fce3a regression).
   # `include`s codetracer_trace_writer_ffi, so it needs --mm:arc and the
   # --nimMainPrefix the FFI's NimMain importc expects (see buildStaticLib).
@@ -418,6 +426,11 @@ task test, "Run all tests":
   # whole dump with RangeDefect; below 2^63 each stays an ordinary integer.
   # Builds ct-print through `tests/ct_print_binary.nim`, hence `-p:tests`.
   exec "nim c -r -d:release -p:src -p:tests tests/test_ct_print_full_large_unsigned.nim"
+  # `ct-print --spans` and `--correlation-index` parse meta.dat before any
+  # other member and refuse a container whose meta.dat this build refuses
+  # (an unknown flags_ext bit), naming it; an absent meta.dat is not refused.
+  # Builds ct-print through `tests/ct_print_binary.nim`, hence `-p:tests`.
+  exec "nim c -r -d:release -p:src -p:tests tests/test_ct_print_refuses_unparsed_meta_dat.nim"
   # `ct-print --full` / `--events` / `--json` / `--json-events`, on
   # split-stream and native containers, stream their output in memory
   # proportional to the trace and finish in seconds on a Python-shaped

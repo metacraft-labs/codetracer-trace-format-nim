@@ -28,7 +28,7 @@ when defined(nimPreviewSlimSystem):
 ## UTF-8 (`utf8_bytes.isWellFormedUtf8`); otherwise they are printed as
 ## `*_hex` / `bytes_b64`. `printHelp` lists the fields.
 
-import std/[os, parseopt, json, strutils, base64, algorithm]
+import std/[os, parseopt, json, strutils, base64, algorithm, options]
 import results
 import codetracer_trace_writer/new_trace_reader
 import codetracer_trace_writer/meta_dat
@@ -679,6 +679,25 @@ proc printMarkersV4(reader: var NewTraceReader, opts: FullOpts) =
       alignLeft(boundary, 24) & "  " & alignLeft(key, 19) & "  " &
       align($stepId, 4) & "  " & showValue
 
+proc parsedMetaDatOrRefuse(data: openArray[byte], blockSize, maxRoot: uint32,
+                           filePath: string): Option[MetaDatContents] =
+  ## The container's `meta.dat`, parsed before any other member is read: a
+  ## reader whose parse of `meta.dat` refuses it MUST NOT read a stream of that
+  ## container (`internal-files.md` §"Extended flags (`flags_ext`)"). A
+  ## `meta.dat` that is present but cannot be read or parsed (an unknown
+  ## `flags_ext` bit, say) is refused, naming the error. One that is absent is
+  ## a different case, not a refusal: `none`, and the caller goes on.
+  if not ctfs_container.hasInternalFile(data, "meta.dat", maxRoot):
+    return none(MetaDatContents)
+  let bytes = ctfs_container.readInternalFile(data, "meta.dat", blockSize,
+    maxRoot)
+  if bytes.isErr:
+    quit("ct-print: " & filePath & ": meta.dat cannot be read: " & bytes.error)
+  let parsed = readMetaDat(bytes.get())
+  if parsed.isErr:
+    quit("ct-print: " & filePath & ": meta.dat parse failed: " & parsed.error)
+  some(parsed.get())
+
 proc printCorrelationIndexV4(filePath: string, opts: FullOpts) =
   ## Report the recording's correlation index — `corrmark.ns`.
   ##
@@ -710,15 +729,13 @@ proc printCorrelationIndexV4(filePath: string, opts: FullOpts) =
   let blockSize = u32le(data, 8)
   # A declared `0` is the auto-filled root (`ctfs-container.md` §1).
   let maxEntries = headerRootEntryCount(data)
-  # The program name is a nicety; a container whose meta.dat this build cannot
-  # parse must still report its index rather than refusing.
+  # `meta.dat` is parsed before `corrmark.ns` is read; a container whose
+  # `meta.dat` this build refuses is refused, not reported. An absent
+  # `meta.dat` only costs the program name.
   var program = filePath
-  let metaBytes = ctfs_container.readInternalFile(
-    data, "meta.dat", blockSize, maxEntries)
-  if metaBytes.isOk:
-    let parsed = readMetaDat(metaBytes.get())
-    if parsed.isOk:
-      program = parsed.get().program
+  let meta = parsedMetaDatOrRefuse(data, blockSize, maxEntries, filePath)
+  if meta.isSome:
+    program = meta.get().program
   let nsRes = ctfs_container.readInternalFile(
     data, CorrmarkNamespaceName, blockSize, maxEntries)
 
@@ -834,6 +851,10 @@ proc printSpans(filePath: string, jsonOut: bool) =
   if blockSize == 0'u32 or maxRoot == 0'u32 or not rootDirectoryFits(bytes):
     quit("ct-print: nonsensical CTFS root header (blockSize=" & $blockSize &
       " maxRootEntries=" & $maxRoot & ") in " & filePath)
+
+  # `meta.dat` is parsed before the span stream is read; a container whose
+  # `meta.dat` this build refuses is refused, not listed.
+  discard parsedMetaDatOrRefuse(bytes, blockSize, maxRoot, filePath)
 
   # "No span stream" and "the span stream is there but would not open" are
   # different answers and must not share an exit. Decide which one it is from
