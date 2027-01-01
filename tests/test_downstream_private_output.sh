@@ -251,7 +251,7 @@ cat >"$tmp/ws/codetracer/ci/prefetch-ci-flake-inputs.sh" <<SH
 case "\$*" in *codetracer-native-recorder*) echo "$marker"; echo "$marker" >&2; exit "\$FAKE_RC" ;; esac
 echo "public: \$*"
 SH
-awk '/^      - name: Fetch every flake input/ { s = 1; next } s && /^      - / { exit } s && r { sub(/^          /, ""); print } s && /^        run: \|/ { r = 1 }' \
+awk '/^      - name: Fetch every flake input/ { s = 1; next } s && /^      - / { exit } s && r { sub(/^            /, ""); print } s && /^          run: \|/ { r = 1 }' \
 	"$ROOT/.github/workflows/downstream-consumers.yml" >"$tmp/prefetch.sh"
 for want in 0 7; do
 	fresh_step
@@ -323,7 +323,7 @@ codetracer-polkavm-recorder
 Upload the consumer logs
 NAMES
 )" ] && [ "$(sed -n '/^jobs:/,$p' <<<"$workflow" | sed -nE 's/^  ([^ ].*):.*/\1/p' | tr '\n' ' ')" = "resolve consumers " ] &&
-	[ "$(grep -cE '^[[:space:]]*(- )?(run|uses):' <<<"$workflow")" -eq $(($(wc -l <<<"$names") + 2)) ] &&
+	[ "$(grep -cE '^[[:space:]]*(- )?(run|uses):' <<<"$workflow")" -eq $(($(wc -l <<<"$names") + 3)) ] &&
 	ok "the jobs and steps are the known ones" || fail "the steps are the known ones" "$names"
 
 echo "== the App key: one job, no pull request, tokens for named repositories"
@@ -337,7 +337,8 @@ secrets_all="$(grep -ciE 'secrets|private-key|app-id' <<<"$workflow")"
 want="    if: github.ref == 'refs/heads/agents' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
 [ "$(grep -E '^    if:' <<<"$consumers")" = "$want" ] && ! grep -qE '^ *(pull_request_target|workflow_run|workflow_call|issue_comment|merge_group):' <<<"$workflow" &&
 	ok "consumers runs on a push to agents or by hand from agents, and on nothing else" || fail "consumers runs on a push to agents or by hand from agents, and on nothing else" "$(grep -E '^    if:' <<<"$consumers")"
-# The two token steps are all that gets the key, and ask for the same.
+# The two token steps ask for the same. The step that fetches the flake inputs
+# is the only other one that gets the key, for the one private input.
 [ "$(sed -n '/^on:/,/^  pull_request:/p' <<<"$workflow")" = "$(printf 'on:\n  push:\n    branches: [agents]\n  pull_request:')" ] &&
 	[ "$(grep -A1 -E '^ *permissions:' <<<"$workflow")" = "$(printf 'permissions:\n  contents: read')" ] &&
 	ok "a push trigger for agents alone; the workflow's own token reads contents" || fail "a push trigger for agents alone; the workflow's own token reads contents"
@@ -365,9 +366,22 @@ for name in "Mint installation token for cross-repo sibling access" "Mint the to
 	got="$(step_text "$consumers" "$name" | sed -E '1d; /^        id: (ci|clone)_token$/d; /^$/d; s/(token@).*/\1/')"
 	[ "$got" = "$wanted_mint" ] || bad+="$name:"$'\n'"$got"$'\n'
 done
-[ -z "$bad" ] && [ "$secrets_all" -eq 4 ] && [ "$(grep -c 'create-github-app-token@' <<<"$workflow")" -eq 2 ] &&
-	ok "the key goes to two token steps alone, each for the named repositories, contents: read" ||
-	fail "the key goes to two token steps alone, each for the named repositories, contents: read" "$bad$(grep -niE 'secrets|private-key|app-id' <<<"$workflow")"
+got="$(step_text "$consumers" "Fetch every flake input later steps evaluate, while the token is valid" | sed -n '/^        uses:/,/^          run:/p')"
+wanted_fetch="$(
+	cat <<'FETCH'
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: |
+            codetracer-rr
+          run: |
+FETCH
+)"
+[ "$got" = "$wanted_fetch" ] || bad+="the flake inputs:"$'\n'"$got"$'\n'
+[ -z "$bad" ] && [ "$secrets_all" -eq 6 ] && [ "$(grep -c 'create-github-app-token@' <<<"$workflow")" -eq 2 ] &&
+	ok "the key goes to two token steps and the flake inputs alone, each for the named repositories, contents: read" ||
+	fail "the key goes to two token steps and the flake inputs alone, each for the named repositories, contents: read" "$bad$(grep -niE 'secrets|private-key|app-id' <<<"$workflow")"
 missing=""
 for n in $(sed -nE 's/^ALWAYS_PRIVATE=\((.*)\)$/\1/p' "$ROOT/ci/downstream/run-consumers.sh"); do
 	grep -qx " *$n" <<<"$wanted_mint" || missing+=" $n"

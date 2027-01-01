@@ -22,7 +22,7 @@
 # WHAT RUNS WHEN, AND WITH WHICH CREDENTIAL
 #   The `consumers` job runs on a push to `agents` and on a manual start from
 #   `agents`. It is the only job that sees the App key, and only its two token
-#   steps get it.
+#   steps and the step that fetches the flake inputs get it.
 #   Each token has `contents: read` on the private repositories the job reads,
 #   named there; public repositories need no entry. A pull request runs the
 #   `resolve` job alone, which has no secret.
@@ -276,7 +276,15 @@ jobs:
         with:
           env-flavor: nix
           gh-token: ${{ steps.ci_token.outputs.token }}
-          # Also the Git and Nix credential of the later steps, for its hour.
+          # Exactly the repositories of the token, which this action uses in its
+          # own steps only.
+          repositories: |
+            codetracer-native-backend
+            codetracer-native-recorder
+            codetracer-rr
+            codetracer-visual-replay
+            isonim-zgui
+            lldb-sys.rs
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           siblings: |
@@ -356,23 +364,31 @@ jobs:
           echo "codetracer-trace-format-nim sibling: ${head}"
 
       - name: Fetch every flake input later steps evaluate, while the token is valid
-        shell: bash
         env:
           CT_DIR: ${{ steps.plan.outputs.ct-dir }}
-        run: |
-          set -euo pipefail
-          PARENT="$(cd "${CT_DIR}/.." && pwd)"
-          bash "${CT_DIR}/ci/prefetch-ci-flake-inputs.sh" --ct-dir "${CT_DIR}" \
-            "${CT_DIR}:ci" \
-            "${GITHUB_WORKSPACE}:default" \
-            "${PARENT}/codetracer-trace-format:default" \
-            "${PARENT}/codetracer-ruby-recorder:default" \
-            "${PARENT}/codetracer-python-recorder:default" \
-            "${PARENT}/codetracer-polkavm-recorder:default"
-          # What this prints is kept on the runner, as its consumer's output is.
-          bash ci/lib/build-quietly.sh "codetracer-native-recorder flake inputs" \
+        # codetracer-native-recorder's flake reads codetracer-rr, and Nix,
+        # unlike Git, takes no token from git-auth. This one exists for this
+        # command alone; the consumers below fetch nothing with a token.
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: |
+            codetracer-rr
+          run: |
+            set -euo pipefail
+            PARENT="$(cd "${CT_DIR}/.." && pwd)"
             bash "${CT_DIR}/ci/prefetch-ci-flake-inputs.sh" --ct-dir "${CT_DIR}" \
-            "${PARENT}/codetracer-native-recorder:default"
+              "${CT_DIR}:ci" \
+              "${GITHUB_WORKSPACE}:default" \
+              "${PARENT}/codetracer-trace-format:default" \
+              "${PARENT}/codetracer-ruby-recorder:default" \
+              "${PARENT}/codetracer-python-recorder:default" \
+              "${PARENT}/codetracer-polkavm-recorder:default"
+            # What this prints is kept on the runner, as its consumer's output is.
+            bash ci/lib/build-quietly.sh "codetracer-native-recorder flake inputs" \
+              bash "${CT_DIR}/ci/prefetch-ci-flake-inputs.sh" --ct-dir "${CT_DIR}" \
+              "${PARENT}/codetracer-native-recorder:default"
 
       - name: Fetch the native backend's Cargo dependencies, while the token is valid
         # A later build finds them in Cargo's own cache. Cargo may write to the

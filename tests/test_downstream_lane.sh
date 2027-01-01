@@ -341,7 +341,7 @@ fi
 # The native recorder's two `repro exec` rows enter codetracer-trace-format's
 # dev shell, and by then the token may be dead. Its flake inputs are fetched
 # with the others.
-if awk '/^      - / { p = 0 } /^      - name: Fetch every flake input/ { p = 1 } p' "$WF" | grep -xF '            "${PARENT}/codetracer-trace-format:default" \' >/dev/null; then
+if awk '/^      - / { p = 0 } /^      - name: Fetch every flake input/ { p = 1 } p' "$WF" | grep -xF '              "${PARENT}/codetracer-trace-format:default" \' >/dev/null; then
 	ok "codetracer-trace-format's flake inputs are fetched while the token is valid"
 else
 	fail "codetracer-trace-format's flake inputs are fetched while the token is valid"
