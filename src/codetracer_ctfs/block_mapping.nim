@@ -78,8 +78,13 @@ proc flushBlockRange*(c: var Ctfs, offset: int, size: int) =
   ## Write a range of in-memory data to the streaming file — or, in deferred
   ## mode, note it for the next `publish`.
   ##
-  ## A failed write is not reported, as in `publish`: `closeCtfs` writes the
-  ## whole image again and reports the failure of that write.
+  ## A failed write is not reported here. Its blocks are noted, so the next
+  ## publication writes them again, and `closeCtfs`, whose seal is the last
+  ## one, reports what is still unwritten then.
+  ##
+  ## No publication writes a block that is not noted, the one in `closeCtfs`
+  ## included. A block changed in memory and not passed here stays as it was in
+  ## the file.
   if not c.streaming:
     return
   if offset + size > c.data.len:
@@ -268,6 +273,16 @@ proc insertDataBlock*(c: var Ctfs, rootBlock: uint64, blockIndex: uint64,
       let newBlock = c.allocBlock()
       c.zeroBlock(newBlock)
       c.writePtr(currentLevelBlock, usable, newBlock)
+      # The pointer is a change to the block of the level below, and this is
+      # its last one: every later index lies in this level or above it. From
+      # level 3 on that block is neither the root nor the block the descent
+      # below starts from, so the flushes after the descent miss it. When it
+      # was published since its previous change, nothing else would write it
+      # again (`ctfs-container.md` §6, "Durability" rule 2: every mapping slot
+      # or block that changed). Pinned by
+      # `tests/test_chain_pointers_are_published.nim`.
+      if c.streaming:
+        c.flushBlock(currentLevelBlock)
       currentLevelBlock = newBlock
     else:
       currentLevelBlock = chainPtr

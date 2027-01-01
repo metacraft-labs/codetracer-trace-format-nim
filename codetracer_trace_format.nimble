@@ -131,6 +131,9 @@ task test, "Run all tests":
   # killed process leaves) has meta.dat, every sealed chunk and every interning
   # record registered before the seal.
   exec "nim c -r -d:release -p:src tests/test_durability_publishes_sealed_chunks.nim"
+  # A member's mapping reaches the file at every level, whenever the container
+  # was published, and every byte of it reads back after close.
+  exec "nim c -r -d:release -p:src tests/test_chain_pointers_are_published.nim"
   exec "nim c -r tests/test_root_directory_overflow.nim"
   exec "nim c -r tests/test_root_directory_grows.nim"
   # A header declaring `MaxRootEntries = 0` is the auto-filled root
