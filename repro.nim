@@ -238,6 +238,7 @@ const testSpecs: seq[TestSpec] = @[
   TestSpec(source: "tests/test_step_map_v2.nim", binary: "build/test-bin/test_step_map_v2"),
   TestSpec(source: "tests/test_durability_publishes_sealed_chunks.nim", binary: "build/test-bin/test_durability_publishes_sealed_chunks"),
   TestSpec(source: "tests/test_chain_pointers_are_published.nim", binary: "build/test-bin/test_chain_pointers_are_published"),
+  TestSpec(source: "tests/test_failed_write_keeps_last_publication.nim", binary: "build/test-bin/test_failed_write_keeps_last_publication"),
   # M61/M61b integrity hardening: the write-side null-mapping guards and the
   # duplicate-name rejection ported from the native-recorder fork.
   TestSpec(source: "tests/test_ctfs_append_null_data_block.nim", binary: "build/test-bin/test_ctfs_append_null_data_block"),

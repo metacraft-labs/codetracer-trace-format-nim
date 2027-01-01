@@ -763,10 +763,19 @@ proc publish*(c: var Ctfs) =
   ## seal"): it increments nothing and the observer does not see it. A write
   ## that fails is retried by the next publication, and `closeCtfs` reports it
   ## (`ioFailure`).
+  ##
+  ## A write that fails ends the publication: after a block no entry is
+  ## written, after an entry no later one. So on a full disk the file reads up
+  ## to the last publication that succeeded. This is about the order of the
+  ## writes only. Nothing here waits until they are on the disk, so it says
+  ## nothing about a power cut.
   if not c.streaming or c.failedObservedSeal or c.streamRefused:
     return
   c.flushDirtyData()
-  if c.rootPublicationOrder.len > 0 and c.dirtyBlocks.len > 0:
+  if c.dirtyBlocks.len > 0:
+    # A block was not written. No entry may point at it, so none is written:
+    # the file keeps the entries of the last publication that succeeded, whose
+    # blocks it holds, and the next publication starts with the blocks again.
     return
   if c.rootLayoutChanged():
     if c.rootPublicationOrder.len > 0:
@@ -805,6 +814,11 @@ proc publish*(c: var Ctfs) =
       if c.sealObserver != nil and c.sealObserver.beforeSeal != nil:
         c.failedObservedSeal = true
       return
+    else:
+      # The entries after it wait for the next publication too. A writer
+      # creates a member before the one that indexes it, so an index is not
+      # published ahead of what it points into.
+      break
   if any:
     c.endSeal()
 

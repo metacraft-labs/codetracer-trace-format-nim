@@ -134,6 +134,9 @@ task test, "Run all tests":
   # A member's mapping reaches the file at every level, whenever the container
   # was published, and every byte of it reads back after close.
   exec "nim c -r -d:release -p:src tests/test_chain_pointers_are_published.nim"
+  # After a write that failed the file reads up to the last publication that
+  # succeeded, whichever write it was.
+  exec "nim c -r -d:release -p:src tests/test_failed_write_keeps_last_publication.nim"
   exec "nim c -r tests/test_root_directory_overflow.nim"
   exec "nim c -r tests/test_root_directory_grows.nim"
   # A header declaring `MaxRootEntries = 0` is the auto-filled root
