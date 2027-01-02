@@ -1,6 +1,6 @@
 ## The native decoder expands `evSyncOrderedAtomic` (type 141) into the
-## acquire and the release it stands for (`Multi-Core-Recorder.md` §9.2.1,
-## "Ordered-atomic trace event", _Expansion — normative_), in a recording
+## acquire and the release it stands for (`internal-files.md`
+## §"Ordered-atomic event (`evSyncOrderedAtomic`)"), in a recording
 ## whose `meta.dat` declares `flags_ext` bit 1 (`CTFS-Binary-Format.md` §2.3,
 ## §2.12).
 ##

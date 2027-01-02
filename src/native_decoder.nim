@@ -128,9 +128,9 @@ const
   ## OS event log magic ("EIDX") — see ct_recorder/event_log_writer.nim.
   EventLogMagic* = [byte(0x45), byte(0x49), byte(0x44), byte(0x58)]
 
-  ## One recorded ordered atomic stored as one event (`Multi-Core-Recorder.md`
-  ## §9.2.1, "Ordered-atomic trace event"). Only a recording whose `meta.dat`
-  ## declares `FlagExtMcrOrderedAtomicEvents` may hold one
+  ## One recorded ordered atomic stored as one event (`internal-files.md`
+  ## §"Ordered-atomic event (`evSyncOrderedAtomic`)"). Only a recording whose
+  ## `meta.dat` declares `FlagExtMcrOrderedAtomicEvents` may hold one
   ## (`CTFS-Binary-Format.md` §2.3):
   ##   off 0..25  : header: type 141, size 64, ctTid, geid g, tick t
   ##   off 26..55 : the v2 ordered acquire's payload: address @0, 'TATO' @8,
@@ -395,8 +395,9 @@ proc expandOrderedAtomic(threadId: uint32, stream: openArray[byte], pos: int,
                          ctTid: uint32, geid, tick: uint64):
     array[2, NativeEvent] =
   ## The acquire and the release the `evSyncOrderedAtomic` stored at
-  ## `stream[pos]` stands for, byte for byte as §9.2.1,
-  ## _Expansion_, gives them. The stored tag bytes (payload @8)
+  ## `stream[pos]` stands for, byte for byte as
+  ## `internal-files.md` §"Ordered-atomic event (`evSyncOrderedAtomic`)"
+  ## gives them. The stored tag bytes (payload @8)
   ## are not read: the tag is written. The halves'
   ## geid and tick add one with u64 wrap-around.
   let p = pos + EventHeaderSize
